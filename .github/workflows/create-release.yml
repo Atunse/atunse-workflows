@@ -1,0 +1,42 @@
+name: Create Draft Semantic Release
+
+on:
+  workflow_call:
+    inputs:
+      version_tag:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  create-release:
+    if: github.ref == 'refs/heads/main'
+    name: Create draft release on main
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Validate semantic version
+        env:
+          VERSION_TAG: ${{ inputs.version_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::Release tag '$VERSION_TAG' must use the vMAJOR.MINOR.PATCH format."
+            exit 1
+          }
+
+      - name: Create a draft release from main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_TAG: ${{ inputs.version_tag }}
+        run: |
+          set -euo pipefail
+          gh release create "$VERSION_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target main \
+            --draft \
+            --title "Release $VERSION_TAG" \
+            --generate-notes
