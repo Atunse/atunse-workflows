@@ -56,32 +56,107 @@ them before relying on the workflows for production because `main` can
 change without a service-repository change.
 
 Configure separate protected `staging` and `production` GitHub Environments.
-Required variables are `OCI_REGISTRY`, `OCI_NAMESPACE`,
-`INFISICAL_IDENTITY_ID`, `INFISICAL_OIDC_AUDIENCE`, `INFISICAL_DOMAIN`,
-`INFISICAL_PROJECT_SLUG`, and `INFISICAL_ENV_SLUG`. Required secrets are
-`OCI_PUSH_USERNAME`, `OCI_PUSH_AUTH_TOKEN`, `OCI_PULL_USERNAME`,
-`OCI_PULL_AUTH_TOKEN`, `SWARM_MANAGER_HOST`, `SWARM_SSH_USER`,
-`SWARM_SSH_PRIVATE_KEY`, `SWARM_SSH_KNOWN_HOSTS`, and `SWARM_ENV_FILE`.
-Use least-privilege, environment-specific credentials and bind Infisical
-identities to the expected repository and GitHub Environment.
 
-The current pipelines use third-party actions by version tag rather than
-full commit SHA. Pin those actions to verified SHAs and enable Dependabot or
-equivalent update automation before treating supply-chain pinning as
-complete.
+## Skipping lint/security-scan steps (`CI_SKIP_LINT`, `CI_SKIP_SCAN`)
 
-## Release flow
+Set the variable `CI_SKIP_LINT` to `"true"` on a calling repo (or
+org-wide) to skip `reusable-ci.yml`'s lint/security-scan steps
+(ruff+bandit+pip-audit / `go vet`+govulncheck / `pnpm audit`) while real
+tests and the Docker build + Trivy image scan still run unconditionally.
+Meant as a temporary unblock for a repo with a large, pre-existing
+lint/dependency backlog (added 2026-10-26 for exactly that reason) - unset
+it once that backlog is actually addressed, not left on indefinitely.
 
-1. Merge reviewed changes to `staging`; CI and security checks run.
-2. Verify the staging deployment and application behavior.
-3. Merge the approved change to `main`.
-4. Publish an immutable `vX.Y.Z` GitHub release from a commit on `main`.
-5. Approve the production Environment and promote the exact staging-tested
-   digest.
+Set `CI_SKIP_SCAN` to `"true"` the same way to skip both Trivy steps
+(filesystem scan + built-image scan) - added 2026-10-26 after a live
+failure in Trivy's binary installer. All Kasuvia Trivy scans explicitly
+pin the scanner to `v0.76.1` because the action's default `v0.63.0` release
+assets are unavailable. This variable skips the reusable CI scans only;
+the separate staging and production deployment image scans still run.
+Deployment image scans explicitly select the image's Linux architecture,
+so ARM64 images are scanned correctly on GitHub's AMD64 runners. The Docker
+build itself always runs either way.
 
-Release branches and mutable `latest` production tags are not used. See
-[`branch-protection-rules.md`](.github/branch-protection-rules.md) for branch,
-tag, and Environment protection guidance.
+`CLOUD_PROVIDER` (`oci`/`gcp`/`aws`) and `IMAGE_ARCH` (`arm64`/`amd64`) pick
+which registry branch runs and what architecture gets built. **Neither is a
+GitHub variable anymore (2026-10-27)** - both are fetched from Infisical at
+run time, along with every `AWS_*`/`GCP_*`/`OCI_*`/`SWARM_*` value. See
+`ONBOARDING.md` for the complete reference; the short version:
+
+**Nothing cloud-specific is set in GitHub at all, for any repo, anymore.**
+The only things left in GitHub are four non-secret Variables
+(`INFISICAL_IDENTITY_ID`/`INFISICAL_OIDC_AUDIENCE`/`INFISICAL_DOMAIN`/
+`INFISICAL_PROJECT_SLUG`, identical on every repo) plus
+`PRODUCTION_MANUAL_GATE_REQUIRED` on the `production` Environment. Both
+deploy workflows fetch everything else - `CLOUD_PROVIDER`, `IMAGE_ARCH`,
+the active cloud's registry identifiers, and the Swarm manager/SSH
+material - from Infisical's `/shared/infra` folder via the same OIDC
+identity that already fetches each service's own runtime secrets. This
+replaced the old per-repo GitHub Variables/Secrets design specifically
+because this GitHub plan doesn't support organization-level secrets for
+private repos (confirmed 2026-10-27) - duplicating ~14 values by hand into
+13 repos was the actual problem being solved, not just a preference.
+
+Operators maintain the shared deployment values in `/shared/infra/deploy`
+and Swarm values in `/shared/infra/swarm` directly in Infisical, in both
+the `staging` and `prod` environments. Use Terraform outputs as the source
+for infrastructure-derived values such as registry names, role ARNs, and
+the Swarm manager host, then enter or update them in Infisical. Terraform
+does not create or update these shared values. OCI registry values and
+Swarm-specific values such as `SWARM_SSH_KNOWN_HOSTS`,
+`SWARM_STAGING_ENV_FILE`, and `SWARM_PROD_ENV_FILE` are also maintained
+there, never per-repository. Each workflow uses the environment-specific
+Swarm env-file key.
+
+Authentication itself is unchanged: GCP and AWS both still use Workload
+Identity Federation / OIDC role assumption (no long-lived credential ever
+exists), OCI still uses the registry username/token pair (its one
+exception, since OCIR has no Workload Identity equivalent). **Do not also
+enable `modules/github_oidc`** (an existing, unused module in
+`kasuvia-infra`, built for a different purpose) in the same AWS account -
+AWS allows only one IAM OIDC provider per issuer URL per account, and
+`modules/aws_registry` creates its own.
+
+Use least-privilege, environment-specific credentials and bind the
+Infisical identity to the expected repository subject.
+
+Every third-party action in these workflows is pinned to a full commit SHA
+(not a mutable tag), with Dependabot configured to keep those pins current -
+see `GOVERNANCE.md` for the rationale.
+
+## How to trigger each workflow
+
+**1. Run CI** - open a PR into `staging` or `main` (source branch can be
+anything), or push directly to `staging`:
+```bash
+git checkout -b my-feature staging
+# ...commit...
+git push origin my-feature
+gh pr create --base staging --title "..." --body "..."
+```
+
+**2. Deploy to staging** - merge that PR. The merge itself pushes to
+`staging`, which is the trigger - nothing else to do:
+```bash
+gh pr merge --merge
+```
+
+**3. Deploy to production** - merge `staging` into `main`, then publish a
+release. Publishing is the trigger, not the push to `main` and not the tag
+alone:
+```bash
+git checkout main && git pull
+git merge staging
+git push origin main
+git tag v1.0.0
+git push origin v1.0.0
+gh release create v1.0.0 --target main --title "v1.0.0" --notes "..."
+```
+
+A push to any other branch triggers nothing. A push to `main` by itself
+triggers nothing - only a published release does. Release branches and
+mutable `latest` tags are not used. See [`GOVERNANCE.md`](GOVERNANCE.md) for
+the policy behind this and Environment protection guidance.
 
 ## Operations
 

@@ -1,3 +1,17 @@
+# CI_SKIP_LINT (2026-10-26, owner's explicit request): set this GitHub
+# Actions variable to "true" on a calling repo (or org-wide) to skip the
+# static-analysis/security-scan steps (ruff+bandit+pip-audit for python,
+# go vet+govulncheck for go, pnpm audit for node) while real tests
+# (pytest/go test) and the Docker build + Trivy image scan still run
+# unconditionally. Meant as a temporary unblock for a repo with a large,
+# pre-existing lint/dependency backlog, not a permanent bypass - unset it
+# (or set "false") once that repo's backlog is actually addressed.
+#
+# CI_SKIP_SCAN (2026-10-26, owner's explicit request): set this GitHub
+# Actions variable to "true" to skip both Trivy steps (filesystem scan +
+# built-image scan). The Trivy action's default v0.63.0 release assets
+# became unavailable, so each scan pins a currently published version
+# explicitly. The Docker build itself still always runs either way.
 name: Reusable CI Pipeline
 
 on:
@@ -29,11 +43,11 @@ jobs:
       contents: read
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Python
         if: inputs.language == 'python'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ inputs.python_version }}
           cache: pip
@@ -45,33 +59,55 @@ jobs:
           python -m pip install -r requirements.txt
           python -m pip install pytest ruff bandit pip-audit
 
-      - name: Test and lint Python
+      - name: Test Python
         if: inputs.language == 'python'
         run: |
-          pytest -q
+          # Real bug, found via a live CI failure (2026-10-26): bare `pytest`
+          # does NOT add the current working directory to sys.path - only
+          # `python -m pytest` does (a side effect of how -m works). These
+          # repos rely on that for their top-level package (e.g. Django's
+          # manage.py convention) since none of them install themselves as
+          # a package or ship a conftest.py/pytest.ini pythonpath setting -
+          # bare `pytest -q` broke every repo's "import <package>" tests the
+          # same way, not just kasuvia-auth's.
+          python -m pytest -q
+
+      - name: Lint and scan Python
+        if: inputs.language == 'python' && vars.CI_SKIP_LINT != 'true'
+        run: |
           ruff check .
-          bandit -r . -x tests,migrations -ll
+          # "migrations" covers Django-style repos; "alembic" covers the
+          # FastAPI+SQLAlchemy repos (store-management, ai-builder,
+          # media-system), whose migration directory is actually named
+          # "alembic" - real gap, found 2026-10-26 while checking this
+          # workflow against a real FastAPI repo (auto-generated migration
+          # files were never actually excluded before this).
+          bandit -r . -x tests,migrations,alembic -ll
           pip-audit --strict -r requirements.txt
 
       - name: Set up Go
         if: inputs.language == 'go'
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           cache: true
 
-      - name: Test and scan Go
+      - name: Test Go
         if: inputs.language == 'go'
         run: |
           go mod download
           go mod verify
           go test -race ./...
+
+      - name: Lint and scan Go
+        if: inputs.language == 'go' && vars.CI_SKIP_LINT != 'true'
+        run: |
           go vet ./...
           go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
 
       - name: Set up Node.js
         if: inputs.language == 'node'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ inputs.node_version }}
 
@@ -81,10 +117,14 @@ jobs:
           corepack enable
           pnpm install --frozen-lockfile
 
-      - name: Test, lint, and audit Node
+      - name: Build Node
         if: inputs.language == 'node'
         run: |
           pnpm run build
+
+      - name: Audit Node
+        if: inputs.language == 'node' && vars.CI_SKIP_LINT != 'true'
+        run: |
           pnpm audit --audit-level high
 
       - name: Reject unsupported language
@@ -94,8 +134,10 @@ jobs:
           exit 1
 
       - name: Scan source, dependencies, and Docker configuration
-        uses: aquasecurity/trivy-action@0.31.0
+        if: vars.CI_SKIP_SCAN != 'true'
+        uses: aquasecurity/trivy-action@76071ef0d7ec797419534a183b498b4d6366cf37 # v0.31.0
         with:
+          version: v0.76.1
           scan-type: fs
           scan-ref: .
           scanners: vuln,secret,misconfig
@@ -104,10 +146,10 @@ jobs:
           exit-code: "1"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Build image for validation
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           load: true
@@ -115,8 +157,10 @@ jobs:
           cache-from: type=gha
 
       - name: Scan built image
-        uses: aquasecurity/trivy-action@0.31.0
+        if: vars.CI_SKIP_SCAN != 'true'
+        uses: aquasecurity/trivy-action@76071ef0d7ec797419534a183b498b4d6366cf37 # v0.31.0
         with:
+          version: v0.76.1
           image-ref: kasuvia-ci/${{ inputs.service_name }}:${{ github.sha }}
           format: table
           severity: CRITICAL,HIGH
