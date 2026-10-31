@@ -1,4 +1,4 @@
-# Kasuvia shared workflows
+# MySchoolHR shared workflows
 
 This repository contains reusable GitHub Actions workflows for service CI,
 staging deployments, and production release promotion.
@@ -69,7 +69,7 @@ it once that backlog is actually addressed, not left on indefinitely.
 
 Set `CI_SKIP_SCAN` to `"true"` the same way to skip both Trivy steps
 (filesystem scan + built-image scan) - added 2026-10-26 after a live
-failure in Trivy's binary installer. All Kasuvia Trivy scans explicitly
+failure in Trivy's binary installer. All MySchoolHR Trivy scans explicitly
 pin the scanner to `v0.76.1` because the action's default `v0.63.0` release
 assets are unavailable. This variable skips the reusable CI scans only;
 the separate staging and production deployment image scans still run.
@@ -113,7 +113,7 @@ Identity Federation / OIDC role assumption (no long-lived credential ever
 exists), OCI still uses the registry username/token pair (its one
 exception, since OCIR has no Workload Identity equivalent). **Do not also
 enable `modules/github_oidc`** (an existing, unused module in
-`kasuvia-infra`, built for a different purpose) in the same AWS account -
+`myschoolhr-infra`, built for a different purpose) in the same AWS account -
 AWS allows only one IAM OIDC provider per issuer URL per account, and
 `modules/aws_registry` creates its own.
 
@@ -164,4 +164,4 @@ Docker builds and Swarm deployments are run by the operator in the approved
 Vagrant environment. These workflows require the stacks, networks, external
 bootstrap secrets, and manager-side interpolation files to exist before the
 first automated service update. See the infrastructure
-[Swarm guide](../kasuvia-infra/swarm/README.md).
+[Swarm guide](../myschoolhr-infra/swarm/README.md).

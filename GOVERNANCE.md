@@ -1,4 +1,4 @@
-# Kasuvia CI/CD Governance
+# MySchoolHR CI/CD Governance
 
 Solo-maintained platform (2026-10-27) - adjust the "Team size" items below the
 moment a second person gets write access to any of these repos; everything
@@ -35,7 +35,7 @@ before full rollout).
 ## Independent environment availability (2026-10-27)
 
 Staging and production are each controlled by their own on/off switch -
-`staging_worker_enabled` / `production_worker_enabled` in `kasuvia-infra`'s
+`staging_worker_enabled` / `production_worker_enabled` in `myschoolhr-infra`'s
 Terraform - with no shared "which environment is active" toggle to manage.
 Turning either off only tears down that environment's own Swarm worker; the
 other is completely unaffected.
@@ -98,7 +98,7 @@ Required on both branches:
 
 ## Dependency / action updates
 
-- `kasuvia-workflows/.github/dependabot.yml` (github-actions ecosystem,
+- `myschoolhr-workflows/.github/dependabot.yml` (github-actions ecosystem,
   weekly) opens PRs for action updates automatically, including re-pinning
   SHA references with the version comment kept in sync.
 - Review and merge Dependabot PRs within 2 weeks unless a given update is
@@ -106,7 +106,7 @@ Required on both branches:
 
 ## Action pinning
 
-- Every third-party `uses:` in `kasuvia-workflows` is pinned to a full
+- Every third-party `uses:` in `myschoolhr-workflows` is pinned to a full
   commit SHA, not a mutable tag (`uses: owner/repo@<sha> # vX` convention).
   This is the whole platform's single point of compromise if ever done
   wrong - a bad tag here would hit all 13 service repos' CI/CD at once, so
@@ -126,7 +126,7 @@ Required on both branches:
   Infisical at all - see `ONBOARDING.md`.
 - Application runtime secrets (per-service) and shared deploy/Swarm config
   both live in Infisical, pulled at deploy time via the
-  `kasuvia-github-actions` OIDC identity (read-only / "viewer" role -
+  `myschoolhr-github-actions` OIDC identity (read-only / "viewer" role -
   deploy workflows only ever read secrets, never write them).
 
 ## Rollback / incident handling
@@ -144,5 +144,5 @@ Required on both branches:
 - Not added yet - **team size: solo**, there's no one else to assign as a
   required reviewer, so a CODEOWNERS file would have no real effect beyond
   documentation. Add one the moment a second engineer gets write access,
-  naming at minimum: `kasuvia-workflows` itself (the highest-leverage repo
+  naming at minimum: `myschoolhr-workflows` itself (the highest-leverage repo
   in the platform - every other repo's CI/CD depends on it).

@@ -70,11 +70,11 @@ logging in. Auth tokens are validated by the registry during login.
 
 ```bash
 # Infisical UI
-Org Settings > Machine Identities > kasuvia-github-actions   -> INFISICAL_IDENTITY_ID
+Org Settings > Machine Identities > myschoolhr-github-actions   -> INFISICAL_IDENTITY_ID
 Project Settings > General > Slug                            -> INFISICAL_PROJECT_SLUG
 ```
 ```
-INFISICAL_OIDC_AUDIENCE = https://github.com/Kasuvia
+INFISICAL_OIDC_AUDIENCE = https://github.com/MySchoolHR
 INFISICAL_DOMAIN        = https://app.infisical.com
 ```
 
@@ -89,15 +89,15 @@ Also enter `SWARM_SSH_USER` and the private key as `SWARM_SSH_PRIVATE_KEY`.
 Terraform does not create or update these values.
 
 **Step 2 - the two values Terraform can't derive**, worked example using
-`35.175.144.247` / `kasuvia_aws` - swap both for your own if different,
-type nothing else differently. **`-i ~/.ssh/kasuvia_aws` is required** -
+`35.175.144.247` / `myschoolhr_aws` - swap both for your own if different,
+type nothing else differently. **`-i ~/.ssh/myschoolhr_aws` is required** -
 plain `ssh` with no `-i` tries your default keys and fails with
 "Permission denied (publickey)". Don't use `sudo ssh` either - that's a
 different, unrelated problem:
 ```bash
 ssh-keyscan 35.175.144.247                                                      # -> SWARM_SSH_KNOWN_HOSTS (same value, both environments)
-ssh -i ~/.ssh/kasuvia_aws ubuntu@35.175.144.247 'realpath ~/swarm/.env.staging'  # -> SWARM_STAGING_ENV_FILE, staging environment
-ssh -i ~/.ssh/kasuvia_aws ubuntu@35.175.144.247 'realpath ~/swarm/.env'          # -> SWARM_PROD_ENV_FILE, prod environment
+ssh -i ~/.ssh/myschoolhr_aws ubuntu@35.175.144.247 'realpath ~/swarm/.env.staging'  # -> SWARM_STAGING_ENV_FILE, staging environment
+ssh -i ~/.ssh/myschoolhr_aws ubuntu@35.175.144.247 'realpath ~/swarm/.env'          # -> SWARM_PROD_ENV_FILE, prod environment
 ```
 
 Store `SWARM_STAGING_ENV_FILE` in the Staging Infisical environment and
@@ -105,7 +105,7 @@ Store `SWARM_STAGING_ENV_FILE` in the Staging Infisical environment and
 `/shared/infra/swarm`. The staging and production workflows validate and
 use their matching key.
 
-## 4. kasuvia-workflows
+## 4. myschoolhr-workflows
 
 Holds no vars/secrets of its own - don't set anything there.
 
