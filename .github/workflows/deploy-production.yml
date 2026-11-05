@@ -452,8 +452,8 @@ jobs:
             echo "::error::Invalid Swarm image variable '$IMAGE_VARIABLE'."
             exit 1
           }
-          [[ "$HEALTHCHECK_URL" =~ ^http://127\.0\.0\.1:[0-9]{1,5}/health$ ]] || {
-            echo "::error::Health check URL must be an explicit local HTTP /health endpoint."
+          [[ "$HEALTHCHECK_URL" =~ ^http://myschoolhr-[a-z0-9-]+:[0-9]{1,5}/health$ ]] || {
+            echo "::error::Health check URL must name a service on the overlay: http://<service>:<port>/health (no service publishes a port)."
             exit 1
           }
           [[ "$IMAGE_REF" =~ @sha256:[a-f0-9]{64}$ ]] || {
@@ -582,9 +582,14 @@ jobs:
                 --image "$image_ref" --secret-add "source=$new_secret,target=runtime_env" "$service"
             fi
           done
+          healthcheck_image="$(grep -E '^HEALTHCHECK_IMAGE=' "$swarm_env_file" | cut -d= -f2-)"
+          [[ "$healthcheck_image" =~ @sha256:[a-f0-9]{64}$ ]] || {
+            echo "HEALTHCHECK_IMAGE in $swarm_env_file must be a curl image by digest." >&2
+            false
+          }
           healthcheck_passed=false
           for attempt in {1..12}; do
-            if curl --fail --silent --show-error --max-time 10 "$healthcheck_url"; then
+            if docker run --rm --network myschoolhr-net "$healthcheck_image" --fail --silent --show-error --max-time 10 "$healthcheck_url"; then
               healthcheck_passed=true
               break
             fi
