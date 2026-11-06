@@ -31,6 +31,10 @@ on:
         required: false
         type: string
         default: "22"
+      validate_container:
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -146,9 +150,11 @@ jobs:
           exit-code: "1"
 
       - name: Set up Docker Buildx
+        if: inputs.validate_container
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Build image for validation
+        if: inputs.validate_container
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -157,7 +163,7 @@ jobs:
           cache-from: type=gha
 
       - name: Scan built image
-        if: vars.CI_SKIP_SCAN != 'true'
+        if: inputs.validate_container && vars.CI_SKIP_SCAN != 'true'
         uses: aquasecurity/trivy-action@76071ef0d7ec797419534a183b498b4d6366cf37 # v0.31.0
         with:
           version: v0.76.1

@@ -116,14 +116,14 @@ Required on both branches:
 
 - No long-lived cloud credentials anywhere - AWS, GCP, and Infisical auth
   all go through short-lived OIDC tokens.
-- **No GitHub Secrets at all, anywhere, as of 2026-10-27.** The Swarm SSH
-  key/known_hosts/env-file path used to be the one exception held directly
-  in GitHub - that assumption was wrong. They now live in Infisical under
-  `/shared/infra/swarm`, fetched the same OIDC way as everything else. The
-  only things left in GitHub are four non-secret Variables
-  (`INFISICAL_IDENTITY_ID`/`INFISICAL_OIDC_AUDIENCE`/`INFISICAL_DOMAIN`/
-  `INFISICAL_PROJECT_SLUG`) needed to make the first authenticated call to
-  Infisical at all - see `ONBOARDING.md`.
+- The only GitHub Secret is `INFRA_REPOSITORY_READ_TOKEN`, a fine-grained,
+  read-only token for the private `myschoolhr-infra` repository. It lets
+  deployment workflows read the pinned canonical image inventory; it has no
+  cloud permissions. See `ONBOARDING.md` for its scope and the matching
+  `MYSCHOOLHR_INFRA_REF` variable.
+- The Swarm SSH key/known_hosts/env-file path lives in Infisical under
+  `/shared/infra/swarm`, fetched through OIDC. The Infisical bootstrap
+  settings remain non-secret GitHub Variables.
 - Application runtime secrets (per-service) and shared deploy/Swarm config
   both live in Infisical, pulled at deploy time via the
   `myschoolhr-github-actions` OIDC identity (read-only / "viewer" role -

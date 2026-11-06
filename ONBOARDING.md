@@ -8,8 +8,9 @@ As of 2026-10-27, almost everything below lives in **Infisical**, not
 GitHub. The shared values in `/shared/infra/deploy` and
 `/shared/infra/swarm` are entered and maintained directly in Infisical by
 operators in both the `staging` and `prod` environments. Terraform does
-not create or update these shared values. Only section 2 and the top of
-section 5 are actually GitHub settings.
+not create or update these shared values. The inventory access in section 2,
+Infisical bootstrap settings in section 3, and production gate in section 6
+are the GitHub settings.
 
 ## 1. Registry values - pick your cloud's block and enter the values in Infisical
 
@@ -18,7 +19,12 @@ section 5 are actually GitHub settings.
 ```bash
 terraform output registry_hostname   # -> Infisical AWS_REGISTRY
 terraform output aws_push_role_arn   # -> Infisical AWS_PUSH_ROLE_ARN
-terraform output aws_pull_role_arn   # -> Infisical AWS_PULL_ROLE_ARN
+terraform output aws_staging_deploy_role_arn # -> staging AWS_DEPLOY_ROLE_ARN
+terraform output aws_production_deploy_role_arn # -> prod AWS_DEPLOY_ROLE_ARN
+terraform output aws_deployment_bucket_name # -> Infisical AWS_DEPLOYMENT_BUCKET
+terraform output aws_staging_deployment_document_name # -> staging AWS_DEPLOY_DOCUMENT_NAME
+terraform output aws_production_deployment_document_name # -> prod AWS_DEPLOY_DOCUMENT_NAME
+terraform output swarm_manager_instance_id  # -> Infisical SWARM_MANAGER_INSTANCE_ID
 ```
 Copy the complete ARN values (format:
 `arn:aws:iam::<12-digit-account-id>:role/<role-name>`) into Infisical.
@@ -27,9 +33,17 @@ Do not enter just the IAM role name.
 AWS_REGION = us-east-1
 IMAGE_ARCH = arm64
 ```
-Use the Terraform outputs above for the registry and role values, then
-enter them in `/shared/infra/deploy` in both environments. No long-lived
-cloud credential is needed - deployments use OIDC.
+Use the staging role and document outputs in the Infisical `staging`
+environment. Use the production role and document outputs in the `prod`
+environment. Enter the shared registry, bucket and manager instance ID in
+`/shared/infra/deploy` in both environments.
+No long-lived AWS credential is needed. GitHub Actions uses OIDC for ECR
+pushes and SSM deployment access. The Swarm manager uses its EC2 instance
+role to pull images from ECR. The SSM deploy role is restricted to the
+configured repository names and GitHub `staging`/`production`
+environments. Staging and production deploy roles and SSM documents are
+separate; the staging role cannot invoke the production document or write
+to the production S3 prefix.
 
 ### `CLOUD_PROVIDER = gcp`
 
@@ -66,7 +80,26 @@ provides them. Usernames must use the OCI-supported tenancy/user format;
 the workflows validate the registry, namespace, and username shapes before
 logging in. Auth tokens are validated by the registry during login.
 
-## 2. Infisical bootstrap identifiers - the only GitHub Variables, same for every cloud
+## 2. Private image inventory access for deployments
+
+The staging and production reusable workflows read the canonical image
+inventory from `myschoolhr-infra` at a pinned commit. Configure these
+organization-level GitHub Actions settings and grant them to the backend
+repositories that call the deploy workflows:
+
+- Secret `INFRA_REPOSITORY_READ_TOKEN`: a fine-grained token restricted to
+  `MySchoolHR/myschoolhr-infra` with **Contents: read-only** permission.
+  Do not use a token with write, administration, or organization permissions.
+  Set an expiration and rotate it by updating the organization secret.
+- Variable `MYSCHOOLHR_INFRA_REF`: the full 40-character commit SHA containing
+  the inventory version to use. Update it deliberately when the inventory
+  changes.
+
+The backend deployment callers use `secrets: inherit`; the secret must be
+available to those repositories. The workflows fail if the token or pinned
+revision is missing, invalid, or cannot read the private repository.
+
+## 3. Infisical bootstrap identifiers - same for every cloud
 
 ```bash
 # Infisical UI
@@ -78,17 +111,20 @@ INFISICAL_OIDC_AUDIENCE = https://github.com/MySchoolHR
 INFISICAL_DOMAIN        = https://app.infisical.com
 ```
 
-## 3. Swarm values - enter in Infisical in both environments, same for every cloud
+## 4. Swarm values - enter in Infisical in both environments, same for every cloud
 
 **Step 1 - get the manager's IP:**
 ```bash
 terraform output swarm_manager_public_ip
 ```
 Enter the resulting IP as `SWARM_MANAGER_HOST` in `/shared/infra/swarm`.
-Also enter `SWARM_SSH_USER` and the private key as `SWARM_SSH_PRIVATE_KEY`.
+For AWS deployments, store `SWARM_MANAGER_INSTANCE_ID` in `/shared/infra/deploy`
+in both environments. The GitHub workflow invokes the manager through AWS
+Systems Manager and does not need its SSH private key or host key. Terraform
+operator provisioning still uses the local SSH key and operator CIDR.
 Terraform does not create or update these values.
 
-**Step 2 - the two values Terraform can't derive**, worked example using
+**Step 2 - the SSH-only values used by OCI/GCP deployments, worked example using
 `35.175.144.247` / `myschoolhr_aws` - swap both for your own if different,
 type nothing else differently. **`-i ~/.ssh/myschoolhr_aws` is required** -
 plain `ssh` with no `-i` tries your default keys and fails with
@@ -102,14 +138,16 @@ ssh -i ~/.ssh/myschoolhr_aws ubuntu@35.175.144.247 'realpath ~/swarm/.env'      
 
 Store `SWARM_STAGING_ENV_FILE` in the Staging Infisical environment and
 `SWARM_PROD_ENV_FILE` in the `prod` Infisical environment, both under
-`/shared/infra/swarm`. The staging and production workflows validate and
-use their matching key.
+`/shared/infra/swarm`. Also store `SWARM_STAGING_NETWORK` and
+`SWARM_PROD_NETWORK` there with the exact overlay network names created by
+the stack. The workflows validate and use their matching environment's
+values.
 
-## 4. myschoolhr-workflows
+## 5. myschoolhr-workflows
 
 Holds no vars/secrets of its own - don't set anything there.
 
-## 5. Complete checklist - every name
+## 6. Complete checklist - every name
 
 ### GitHub (Settings -> Secrets and variables -> Actions), same on every repo
 
@@ -123,14 +161,18 @@ INFISICAL_IDENTITY_ID, INFISICAL_OIDC_AUDIENCE, INFISICAL_DOMAIN, INFISICAL_PROJ
 PRODUCTION_MANUAL_GATE_REQUIRED = true
 ```
 
-No GitHub Secrets, anywhere. That's the entire GitHub-side list.
+`INFRA_REPOSITORY_READ_TOKEN` and `MYSCHOOLHR_INFRA_REF` are configured at
+the organization level as described in section 2.
 
 ### Infisical `/shared/infra/deploy`, both environments
 
 ```
 CLOUD_PROVIDER, IMAGE_ARCH                          <- entered by hand, section 1
 AWS_REGION, AWS_REGISTRY,
-AWS_PUSH_ROLE_ARN, AWS_PULL_ROLE_ARN                <- entered by hand, section 1 (aws)
+AWS_PUSH_ROLE_ARN,
+AWS_DEPLOY_ROLE_ARN, AWS_DEPLOYMENT_BUCKET,
+AWS_DEPLOY_DOCUMENT_NAME,
+SWARM_MANAGER_INSTANCE_ID                           <- entered by hand from Terraform outputs (aws)
 GCP_PROJECT, GCP_REGISTRY, GCP_REPOSITORY,
 GCP_WORKLOAD_IDENTITY_PROVIDER,
 GCP_PUSH_SERVICE_ACCOUNT, GCP_PULL_SERVICE_ACCOUNT  <- entered by hand, section 1 (gcp)
@@ -142,9 +184,11 @@ OCI_PULL_AUTH_TOKEN                                  <- entered by hand, section
 ### Infisical `/shared/infra/swarm`, both environments
 
 ```
-SWARM_MANAGER_HOST, SWARM_SSH_USER, SWARM_SSH_PRIVATE_KEY  <- entered by hand, section 3
-SWARM_SSH_KNOWN_HOSTS, SWARM_STAGING_ENV_FILE                <- entered by hand, section 3 (staging)
-SWARM_PROD_ENV_FILE                                          <- entered by hand, section 3 (prod)
+SWARM_MANAGER_HOST, SWARM_SSH_USER, SWARM_SSH_PRIVATE_KEY,
+SWARM_SSH_KNOWN_HOSTS                                        <- OCI/GCP workflows only
+SWARM_STAGING_ENV_FILE                                       <- both providers, staging env
+SWARM_PROD_ENV_FILE                                          <- both providers, prod env
+SWARM_STAGING_NETWORK, SWARM_PROD_NETWORK                   <- both providers
 ```
 
 ### In the repo's own workflow files, not Settings

@@ -28,6 +28,10 @@ on:
         required: false
         type: string
         default: ""
+    secrets:
+      INFRA_REPOSITORY_READ_TOKEN:
+        description: Read-only token for the private myschoolhr-infra repository
+        required: true
 
 permissions:
   contents: read
@@ -116,6 +120,41 @@ jobs:
           ref: ${{ inputs.version_tag }}
           fetch-depth: 0
 
+      - name: Validate infrastructure inventory revision
+        env:
+          INFRA_REPOSITORY_REF: ${{ vars.MYSCHOOLHR_INFRA_REF }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$INFRA_REPOSITORY_REF" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::Set the organization variable MYSCHOOLHR_INFRA_REF to a full 40-character commit SHA."
+            exit 1
+          }
+
+      - name: Check out the private container image inventory
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: MySchoolHR/myschoolhr-infra
+          ref: ${{ vars.MYSCHOOLHR_INFRA_REF }}
+          token: ${{ secrets.INFRA_REPOSITORY_READ_TOKEN }}
+          path: .infra-image-inventory
+          sparse-checkout: |
+            terraform/container-image-inventory.json
+            terraform/scripts/resolve_container_image.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Resolve and validate canonical image name
+        id: image_inventory
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          SERVICE_NAME: ${{ inputs.service_name }}
+        run: |
+          set -Eeuo pipefail
+          python3 .infra-image-inventory/terraform/scripts/resolve_container_image.py \
+            --inventory .infra-image-inventory/terraform/container-image-inventory.json \
+            --repository "$GITHUB_REPOSITORY" \
+            --service-name "$SERVICE_NAME" >> "$GITHUB_OUTPUT"
+
       - name: Validate release tag and source branch
         id: release
         env:
@@ -158,23 +197,18 @@ jobs:
           INFISICAL_DOMAIN: ${{ vars.INFISICAL_DOMAIN }}
         run: |
           set -Eeuo pipefail
-          # Keep in sync by hand with myschoolhr-infra's own cloud_provider
-          # Terraform variable - two separate systems, no automatic link.
-          # GCP's and AWS's values are Workload Identity / OIDC-role
-          # identifiers, not credentials - there is no GCP or AWS secret to
-          # configure at all.
-          CLOUD_PROVIDER="${CLOUD_PROVIDER:-oci}"
+          CLOUD_PROVIDER="${CLOUD_PROVIDER:-}"
           [[ "$CLOUD_PROVIDER" == "oci" || "$CLOUD_PROVIDER" == "gcp" || "$CLOUD_PROVIDER" == "aws" ]] || {
-            echo "::error::CLOUD_PROVIDER must be 'oci', 'gcp', or 'aws', got '$CLOUD_PROVIDER'."
+            echo "::error::CLOUD_PROVIDER must be explicitly set to 'oci', 'gcp', or 'aws' in Infisical; got '$CLOUD_PROVIDER'."
             exit 1
           }
           case "$CLOUD_PROVIDER" in
             oci) registry_names=(OCI_REGISTRY OCI_NAMESPACE OCI_PUSH_USERNAME OCI_PUSH_AUTH_TOKEN OCI_PULL_USERNAME OCI_PULL_AUTH_TOKEN) ;;
             gcp) registry_names=(GCP_REGISTRY GCP_PROJECT GCP_REPOSITORY GCP_WORKLOAD_IDENTITY_PROVIDER GCP_PUSH_SERVICE_ACCOUNT GCP_PULL_SERVICE_ACCOUNT) ;;
-            aws) registry_names=(AWS_REGION AWS_REGISTRY AWS_PUSH_ROLE_ARN AWS_PULL_ROLE_ARN) ;;
+            aws) registry_names=(AWS_REGION AWS_REGISTRY AWS_PUSH_ROLE_ARN AWS_DEPLOY_ROLE_ARN AWS_DEPLOYMENT_BUCKET AWS_DEPLOY_DOCUMENT_NAME SWARM_MANAGER_INSTANCE_ID) ;;
           esac
           if [[ "$CLOUD_PROVIDER" == "aws" ]]; then
-            for role_name in AWS_PUSH_ROLE_ARN AWS_PULL_ROLE_ARN; do
+            for role_name in AWS_PUSH_ROLE_ARN AWS_DEPLOY_ROLE_ARN; do
               if role_arn="$(printenv "$role_name")"; then
                 if [[ -n "$role_arn" && ! "$role_arn" =~ ^arn:aws(-[a-z0-9-]+)?:iam::[0-9]{12}:role/.+ ]]; then
                   echo "::error::$role_name must be a full IAM role ARN (arn:aws:iam::<12-digit-account-id>:role/<role-name>), not a role name. Copy the corresponding Terraform output into Infisical."
@@ -188,10 +222,25 @@ jobs:
           # (2026-10-27).
           missing_names=()
           for name in "${registry_names[@]}" \
-            SWARM_MANAGER_HOST SWARM_SSH_USER SWARM_SSH_PRIVATE_KEY \
-            SWARM_SSH_KNOWN_HOSTS SWARM_PROD_ENV_FILE INFISICAL_IDENTITY_ID \
+            INFISICAL_IDENTITY_ID \
             INFISICAL_OIDC_AUDIENCE \
             INFISICAL_PROJECT_SLUG INFISICAL_DOMAIN; do
+            if value="$(printenv "$name")" && [[ -n "$value" ]]; then
+              :
+            else
+              missing_names+=("$name")
+            fi
+          done
+          if [[ "$CLOUD_PROVIDER" != "aws" ]]; then
+            for name in SWARM_MANAGER_HOST SWARM_SSH_USER SWARM_SSH_PRIVATE_KEY SWARM_SSH_KNOWN_HOSTS; do
+              if value="$(printenv "$name")" && [[ -n "$value" ]]; then
+                :
+              else
+                missing_names+=("$name")
+              fi
+            done
+          fi
+          for name in SWARM_PROD_ENV_FILE SWARM_PROD_NETWORK; do
             if value="$(printenv "$name")" && [[ -n "$value" ]]; then
               :
             else
@@ -203,6 +252,28 @@ jobs:
             exit 1
           fi
           case "$CLOUD_PROVIDER" in
+            aws)
+              [[ "$AWS_REGION" =~ ^[a-z]{2}(-gov)?-[a-z]+-[0-9]+$ ]] || {
+                echo "::error::AWS_REGION must be a valid AWS region name."
+                exit 1
+              }
+              [[ "$AWS_REGISTRY" =~ ^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+-[0-9]+\.amazonaws\.com$ ]] || {
+                echo "::error::AWS_REGISTRY must be the ECR registry hostname output by Terraform."
+                exit 1
+              }
+              [[ "$SWARM_MANAGER_INSTANCE_ID" =~ ^i-[0-9a-f]+$ ]] || {
+                echo "::error::SWARM_MANAGER_INSTANCE_ID must be an EC2 instance ID from Terraform."
+                exit 1
+              }
+              [[ "$AWS_DEPLOYMENT_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] || {
+                echo "::error::AWS_DEPLOYMENT_BUCKET must be the S3 bucket name output by Terraform."
+                exit 1
+              }
+              [[ "$AWS_DEPLOY_DOCUMENT_NAME" =~ ^[A-Za-z0-9_.-]{1,128}$ ]] || {
+                echo "::error::AWS_DEPLOY_DOCUMENT_NAME must be the restricted SSM document name output by Terraform."
+                exit 1
+              }
+              ;;
             gcp)
               [[ "$GCP_REGISTRY" =~ ^[a-z0-9-]+-docker\.pkg\.dev$ ]] || {
                 echo "::error::GCP_REGISTRY must be an Artifact Registry hostname such as us-central1-docker.pkg.dev."
@@ -294,18 +365,17 @@ jobs:
         id: image
         env:
           CLOUD_PROVIDER: ${{ steps.config.outputs.cloud_provider }}
-          SERVICE_NAME: ${{ inputs.service_name }}
-          OCI_REPOSITORY: ${{ github.repository }}
+          CANONICAL_IMAGE_NAME: ${{ steps.image_inventory.outputs.image_name }}
           RELEASE_COMMIT: ${{ steps.release.outputs.commit }}
           VERSION_TAG: ${{ inputs.version_tag }}
         run: |
           set -euo pipefail
           case "$CLOUD_PROVIDER" in
-            oci) IMAGE_NAME="${OCI_REGISTRY}/${OCI_NAMESPACE}/${OCI_REPOSITORY,,}" ;;
-            gcp) IMAGE_NAME="${GCP_REGISTRY}/${GCP_PROJECT}/${GCP_REPOSITORY}/${OCI_REPOSITORY,,}" ;;
+            oci) IMAGE_NAME="${OCI_REGISTRY}/${OCI_NAMESPACE}/${CANONICAL_IMAGE_NAME}" ;;
+            gcp) IMAGE_NAME="${GCP_REGISTRY}/${GCP_PROJECT}/${GCP_REPOSITORY}/${CANONICAL_IMAGE_NAME}" ;;
             # ECR's flat per-repo structure - see modules/aws_registry's own
             # doc comment for why repository names aren't guessed.
-            aws) IMAGE_NAME="${AWS_REGISTRY}/${SERVICE_NAME}" ;;
+            aws) IMAGE_NAME="${AWS_REGISTRY}/${CANONICAL_IMAGE_NAME}" ;;
           esac
           STAGING_TAG="sha-${RELEASE_COMMIT}"
           docker buildx imagetools inspect "${IMAGE_NAME}:${STAGING_TAG}" \
@@ -396,27 +466,11 @@ jobs:
           service_account: ${{ env.GCP_PULL_SERVICE_ACCOUNT }}
           token_format: access_token
 
-      - name: Authenticate to AWS via GitHub OIDC (pull)
-        if: steps.config.outputs.cloud_provider == 'aws'
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
-        with:
-          role-to-assume: ${{ env.AWS_PULL_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Fetch AWS ECR password
-        if: steps.config.outputs.cloud_provider == 'aws'
-        id: aws_ecr_password
-        run: |
-          set -euo pipefail
-          PASSWORD="$(aws ecr get-login-password --region "$AWS_REGION")"
-          echo "::add-mask::$PASSWORD"
-          echo "password=$PASSWORD" >> "$GITHUB_OUTPUT"
-
-      - name: Deploy promoted digest and rotate Swarm runtime secret
+      - name: Deploy promoted digest and rotate Swarm runtime secret over SSH
+        if: steps.config.outputs.cloud_provider != 'aws'
         env:
           CLOUD_PROVIDER: ${{ steps.config.outputs.cloud_provider }}
           GCP_PULL_ACCESS_TOKEN: ${{ steps.gcp_auth_pull.outputs.access_token }}
-          AWS_ECR_PASSWORD: ${{ steps.aws_ecr_password.outputs.password }}
           SWARM_SERVICE: ${{ inputs.swarm_service }}
           SECRET_VARIABLE: ${{ inputs.secret_variable }}
           IMAGE_VARIABLE: ${{ inputs.image_variable }}
@@ -501,14 +555,6 @@ jobs:
               }
               printf '%s' "$GCP_PULL_ACCESS_TOKEN" | "${SSH[@]}" \
                 "DOCKER_CONFIG='$DOCKER_CONFIG_PATH' docker login 'https://$GCP_REGISTRY' --username oauth2accesstoken --password-stdin"
-              ;;
-            aws)
-              [[ "$AWS_REGISTRY" =~ ^[A-Za-z0-9.-]+$ ]] || {
-                echo "::error::AWS_REGISTRY contains unsupported shell characters."
-                exit 1
-              }
-              printf '%s' "$AWS_ECR_PASSWORD" | "${SSH[@]}" \
-                "DOCKER_CONFIG='$DOCKER_CONFIG_PATH' docker login '$AWS_REGISTRY' --username AWS --password-stdin"
               ;;
           esac
           "${SSH[@]}" "docker secret create '$SECRET_NAME' -" < "$RUNTIME_ENV_FILE"
@@ -616,3 +662,154 @@ jobs:
             done
           fi
           REMOTE
+
+      - name: Assume AWS SSM deployment role
+        if: steps.config.outputs.cloud_provider == 'aws'
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ env.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy promoted image and runtime secret through SSM
+        if: steps.config.outputs.cloud_provider == 'aws'
+        env:
+          AWS_REGION: ${{ env.AWS_REGION }}
+          AWS_DEPLOYMENT_BUCKET: ${{ env.AWS_DEPLOYMENT_BUCKET }}
+          AWS_DEPLOY_DOCUMENT_NAME: ${{ env.AWS_DEPLOY_DOCUMENT_NAME }}
+          SWARM_MANAGER_INSTANCE_ID: ${{ env.SWARM_MANAGER_INSTANCE_ID }}
+          SWARM_SERVICE: ${{ inputs.swarm_service }}
+          ADDITIONAL_SWARM_SERVICES: ${{ inputs.additional_swarm_services }}
+          SECRET_VARIABLE: ${{ inputs.secret_variable }}
+          IMAGE_VARIABLE: ${{ inputs.image_variable }}
+          HEALTHCHECK_URL: ${{ inputs.healthcheck_url }}
+          IMAGE_REF: ${{ steps.image.outputs.name }}@${{ steps.image.outputs.digest }}
+          RUNTIME_ENV_FILE: ${{ runner.temp }}/myschoolhr-runtime.env
+          SWARM_ENV_FILE: ${{ env.SWARM_PROD_ENV_FILE }}
+          SWARM_DOCKER_NETWORK: ${{ env.SWARM_PROD_NETWORK }}
+          DEPLOY_ENVIRONMENT: production
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$SWARM_SERVICE" =~ ^[a-zA-Z0-9_.-]+$ ]] || {
+            echo "::error::Invalid Swarm service name."
+            exit 1
+          }
+          [[ "$DEPLOY_ENVIRONMENT" == "production" ]] || {
+            echo "::error::The production workflow can only deploy to production."
+            exit 1
+          }
+          [[ "$SECRET_VARIABLE" =~ ^[A-Z][A-Z0-9_]*$ && "$IMAGE_VARIABLE" =~ ^[A-Z][A-Z0-9_]*$ ]] || {
+            echo "::error::Invalid Swarm runtime variable name."
+            exit 1
+          }
+          [[ "$HEALTHCHECK_URL" =~ ^http://myschoolhr-[a-z0-9-]+:[0-9]{1,5}/health$ ]] || {
+            echo "::error::Health check URL must name a service on the private overlay."
+            exit 1
+          }
+          [[ "$IMAGE_REF" =~ @sha256:[a-f0-9]{64}$ ]] || {
+            echo "::error::Deployment image reference is not an immutable OCI digest."
+            exit 1
+          }
+          [[ "$SWARM_ENV_FILE" == /* && "$SWARM_ENV_FILE" != *$'\n'* ]] || {
+            echo "::error::SWARM_PROD_ENV_FILE must be an absolute path without line breaks."
+            exit 1
+          }
+          [[ "$GITHUB_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
+            echo "::error::Unexpected repository name in deployment context."
+            exit 1
+          }
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40,64}$ ]] || {
+            echo "::error::Unexpected commit SHA in deployment context."
+            exit 1
+          }
+          [[ "$SWARM_MANAGER_INSTANCE_ID" =~ ^i-[0-9a-f]+$ ]] || {
+            echo "::error::Invalid Swarm manager instance ID."
+            exit 1
+          }
+          [[ "$AWS_DEPLOYMENT_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] || {
+            echo "::error::Invalid deployment bucket name."
+            exit 1
+          }
+          [[ "$AWS_DEPLOY_DOCUMENT_NAME" =~ ^[A-Za-z0-9_.-]{1,128}$ ]] || {
+            echo "::error::Invalid SSM deployment document name."
+            exit 1
+          }
+          test -s "$RUNTIME_ENV_FILE" || {
+            echo "::error::Infisical did not produce a non-empty runtime configuration file."
+            exit 1
+          }
+
+          workdir="$(mktemp -d "$RUNNER_TEMP/myschoolhr-ssm.XXXXXX")"
+          object_key="deploy/${DEPLOY_ENVIRONMENT}/${GITHUB_REPOSITORY}/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/${GITHUB_SHA}"
+          object_uploaded=false
+          cleanup() {
+            status=$?
+            trap - EXIT
+            rm -rf -- "$workdir"
+            rm -f -- "$RUNTIME_ENV_FILE"
+            if [[ "$object_uploaded" == true ]]; then
+              for suffix in context.json runtime.env; do
+                if ! aws s3 rm "s3://${AWS_DEPLOYMENT_BUCKET}/${object_key}.${suffix}" --region "$AWS_REGION" --only-show-errors; then
+                  echo "::error::Could not remove temporary deployment object ${suffix}; bucket lifecycle expiry remains enabled."
+                  status=1
+                fi
+              done
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          repository_hash="$(printf '%s' "$GITHUB_REPOSITORY" | sha256sum | cut -c1-8)"
+          secret_name="myschoolhr-${DEPLOY_ENVIRONMENT}-${repository_hash}-${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ ${#secret_name} -le 64 ]] || {
+            echo "::error::Generated Swarm secret name exceeds the 64-character limit."
+            exit 1
+          }
+          jq -n \
+            --arg swarm_env_file "$SWARM_ENV_FILE" \
+            --arg image_ref "$IMAGE_REF" \
+            --arg secret_variable "$SECRET_VARIABLE" \
+            --arg image_variable "$IMAGE_VARIABLE" \
+            --arg healthcheck_url "$HEALTHCHECK_URL" \
+            --arg registry "$AWS_REGISTRY" \
+            --arg region "$AWS_REGION" \
+            --arg docker_network "$SWARM_DOCKER_NETWORK" \
+            --arg secret_name "$secret_name" \
+            --arg service "$SWARM_SERVICE" \
+            --arg additional "$ADDITIONAL_SWARM_SERVICES" \
+            --arg environment "$DEPLOY_ENVIRONMENT" \
+            '{swarm_env_file:$swarm_env_file,image_ref:$image_ref,secret_variable:$secret_variable,image_variable:$image_variable,healthcheck_url:$healthcheck_url,registry:$registry,region:$region,docker_network:$docker_network,environment:$environment,secret_name:$secret_name,services:([$service]+($additional|split("\n")|map(select(length>0))))}' \
+            > "$workdir/context.json"
+          install -m 600 "$RUNTIME_ENV_FILE" "$workdir/runtime.env"
+          aws s3 cp "$workdir/context.json" "s3://${AWS_DEPLOYMENT_BUCKET}/${object_key}.context.json" \
+            --region "$AWS_REGION" --sse AES256 --only-show-errors
+          object_uploaded=true
+          aws s3 cp "$workdir/runtime.env" "s3://${AWS_DEPLOYMENT_BUCKET}/${object_key}.runtime.env" \
+            --region "$AWS_REGION" --sse AES256 --only-show-errors
+
+          command_id="$(aws ssm send-command \
+            --instance-ids "$SWARM_MANAGER_INSTANCE_ID" \
+            --document-name "$AWS_DEPLOY_DOCUMENT_NAME" \
+            --parameters "$(jq -cn --arg bucket "$AWS_DEPLOYMENT_BUCKET" --arg key "$object_key" --arg region "$AWS_REGION" --arg environment "$DEPLOY_ENVIRONMENT" '{Bucket:[$bucket],ObjectKey:[$key],Region:[$region],Environment:[$environment]}')" \
+            --query 'Command.CommandId' --output text)"
+          [[ "$command_id" =~ ^[a-f0-9-]+$ ]] || {
+            echo "::error::AWS Systems Manager returned an invalid command ID."
+            exit 1
+          }
+          if aws ssm wait command-executed --command-id "$command_id" \
+            --instance-id "$SWARM_MANAGER_INSTANCE_ID"; then
+            aws ssm get-command-invocation --command-id "$command_id" \
+              --instance-id "$SWARM_MANAGER_INSTANCE_ID" \
+              --query StandardOutputContent --output text
+          else
+            if ! aws ssm get-command-invocation --command-id "$command_id" \
+              --instance-id "$SWARM_MANAGER_INSTANCE_ID" \
+              --query '{Status:Status,Details:StandardErrorContent,Output:StandardOutputContent}' --output json; then
+              echo "::error::Could not retrieve the failed SSM command invocation details."
+            fi
+            echo "::error::SSM deployment failed. Review the invocation output above."
+            exit 1
+          fi

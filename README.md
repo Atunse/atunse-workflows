@@ -23,22 +23,29 @@ successful.
 
 The caller supplies `service_name`, `language`, `swarm_service`,
 `infisical_path`, `secret_variable`, `image_variable`, and `healthcheck_url`.
-After CI succeeds, the workflow builds a `linux/arm64` image, scans it,
-publishes it to private OCIR by commit tag, resolves the digest, fetches
-runtime configuration from Infisical using GitHub OIDC, and deploys the
-digest to the staging Swarm service. A manager-side health check gates
-completion. `additional_swarm_services` can target a related worker that
-shares the same image and runtime configuration.
+After CI succeeds, the workflow reads the provider-neutral image name for
+the caller repository from the pinned `myschoolhr-infra` inventory, builds
+and scans the image, publishes it to the selected cloud registry by commit
+tag, resolves the digest, fetches runtime configuration from Infisical using
+GitHub OIDC, and deploys the digest to the staging Swarm service. A
+manager-side health check gates completion. `additional_swarm_services` can
+target a related worker that shares the same image and runtime configuration.
 
 ### `deploy-production.yml`
 
 The caller supplies `version_tag`, `service_name`, `swarm_service`,
 `infisical_path`, `secret_variable`, `image_variable`, and `healthcheck_url`.
 The workflow requires a `vMAJOR.MINOR.PATCH` release tag whose commit is on
-`main`. It resolves and scans the matching staging image, tags the same
-digest for release without rebuilding, fetches production configuration
-through OIDC, and deploys by digest. A manager-side health check gates
-completion. `additional_swarm_services` supports related workers.
+`main`. It resolves and scans the matching staging image using the same
+canonical image name, tags the same digest for release without rebuilding,
+fetches production configuration through OIDC, and deploys by digest. A
+manager-side health check gates completion. `additional_swarm_services`
+supports related workers.
+
+OCI and GCP image paths use the canonical image name from the shared
+inventory, not the GitHub repository name. Existing staging images published
+under the previous GitHub-repository paths must be rebuilt before they can
+be promoted by this workflow.
 
 ### `create-release.yml`
 
@@ -56,6 +63,9 @@ them before relying on the workflows for production because `main` can
 change without a service-repository change.
 
 Configure separate protected `staging` and `production` GitHub Environments.
+Configure `INFRA_REPOSITORY_READ_TOKEN` and `MYSCHOOLHR_INFRA_REF` as
+described in `ONBOARDING.md` so deployment jobs can read the private,
+version-pinned image inventory.
 
 ## Skipping lint/security-scan steps (`CI_SKIP_LINT`, `CI_SKIP_SCAN`)
 
