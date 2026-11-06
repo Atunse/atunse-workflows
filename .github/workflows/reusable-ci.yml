@@ -37,6 +37,14 @@ on:
         required: false
         type: boolean
         default: true
+      test_settings_module:
+        required: false
+        type: string
+        default: ""
+      test_environment:
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -67,6 +75,9 @@ jobs:
 
       - name: Test Python
         if: inputs.language == 'python'
+        env:
+          DJANGO_SETTINGS_MODULE: ${{ inputs.test_settings_module }}
+          MYSCHOOLHR_ENVIRONMENT: ${{ inputs.test_environment }}
         run: |
           # Real bug, found via a live CI failure (2026-10-26): bare `pytest`
           # does NOT add the current working directory to sys.path - only
