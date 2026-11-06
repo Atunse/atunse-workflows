@@ -83,20 +83,21 @@ logging in. Auth tokens are validated by the registry during login.
 ## 2. Private image inventory access for deployments
 
 The staging and production reusable workflows read the canonical image
-inventory from `myschoolhr-infra` at a pinned commit. Configure these
-organization-level GitHub Actions settings and grant them to the backend
-repositories that call the deploy workflows:
+inventory from `myschoolhr-infra` at a pinned commit. Because this
+organization uses the GitHub Free plan with private repositories, configure
+these settings separately in every private service repository that calls the
+deploy workflows:
 
 - Secret `INFRA_REPOSITORY_READ_TOKEN`: a fine-grained token restricted to
   `MySchoolHR/myschoolhr-infra` with **Contents: read-only** permission.
   Do not use a token with write, administration, or organization permissions.
-  Set an expiration and rotate it by updating the organization secret.
+  Set an expiration and rotate it by updating each repository secret.
 - Variable `MYSCHOOLHR_INFRA_REF`: the full 40-character commit SHA containing
-  the inventory version to use. Update it deliberately when the inventory
-  changes.
+  the inventory version to use. Update it deliberately in each repository
+  when the inventory changes.
 
-The backend deployment callers use `secrets: inherit`; the secret must be
-available to those repositories. The workflows fail if the token or pinned
+The backend deployment callers use `secrets: inherit`; the repository secret
+must be available in each caller. The workflows fail if the token or pinned
 revision is missing, invalid, or cannot read the private repository.
 
 ## 3. Infisical bootstrap identifiers - same for every cloud
@@ -161,8 +162,21 @@ INFISICAL_IDENTITY_ID, INFISICAL_OIDC_AUDIENCE, INFISICAL_DOMAIN, INFISICAL_PROJ
 PRODUCTION_MANUAL_GATE_REQUIRED = true
 ```
 
-`INFRA_REPOSITORY_READ_TOKEN` and `MYSCHOOLHR_INFRA_REF` are configured at
-the organization level as described in section 2.
+`INFRA_REPOSITORY_READ_TOKEN` and `MYSCHOOLHR_INFRA_REF` are configured
+separately in every private service repository as described in section 2.
+
+Optional temporary CI bypass variables, also configured per service
+repository, are:
+
+```text
+CI_SKIP_LINT = true
+CI_SKIP_SCAN = true
+```
+
+They are disabled by default. Missing, empty, `false`, or any value other
+than the exact lowercase string `true` keeps the checks enabled. These
+variables skip reusable CI checks only. Staging and production deployment
+image scans remain enabled.
 
 ### Infisical `/shared/infra/deploy`, both environments
 

@@ -1,17 +1,19 @@
 # CI_SKIP_LINT (2026-10-26, owner's explicit request): set this GitHub
-# Actions variable to "true" on a calling repo (or org-wide) to skip the
+# Actions variable to the exact string "true" on a calling repo to skip the
 # static-analysis/security-scan steps (ruff+bandit+pip-audit for python,
 # go vet+govulncheck for go, pnpm audit for node) while real tests
 # (pytest/go test) and the Docker build + Trivy image scan still run
 # unconditionally. Meant as a temporary unblock for a repo with a large,
 # pre-existing lint/dependency backlog, not a permanent bypass - unset it
-# (or set "false") once that repo's backlog is actually addressed.
+# (or set "false") once that repo's backlog is actually addressed. Missing,
+# empty, and any value other than "true" keep these checks enabled.
 #
 # CI_SKIP_SCAN (2026-10-26, owner's explicit request): set this GitHub
-# Actions variable to "true" to skip both Trivy steps (filesystem scan +
+# Actions variable to the exact string "true" to skip both Trivy steps (filesystem scan +
 # built-image scan). The Trivy action's default v0.63.0 release assets
 # became unavailable, so each scan pins a currently published version
-# explicitly. The Docker build itself still always runs either way.
+# explicitly. The Docker build itself still always runs either way. Missing,
+# empty, and any value other than "true" keep both scans enabled.
 name: Reusable CI Pipeline
 
 on:

@@ -69,15 +69,16 @@ version-pinned image inventory.
 
 ## Skipping lint/security-scan steps (`CI_SKIP_LINT`, `CI_SKIP_SCAN`)
 
-Set the variable `CI_SKIP_LINT` to `"true"` on a calling repo (or
-org-wide) to skip `reusable-ci.yml`'s lint/security-scan steps
+Set the repository variable `CI_SKIP_LINT` to the exact string `"true"` on a
+calling service repository to skip `reusable-ci.yml`'s lint/security-scan steps
 (ruff+bandit+pip-audit / `go vet`+govulncheck / `pnpm audit`) while real
 tests and the Docker build + Trivy image scan still run unconditionally.
 Meant as a temporary unblock for a repo with a large, pre-existing
 lint/dependency backlog (added 2026-10-26 for exactly that reason) - unset
 it once that backlog is actually addressed, not left on indefinitely.
 
-Set `CI_SKIP_SCAN` to `"true"` the same way to skip both Trivy steps
+Set the repository variable `CI_SKIP_SCAN` to the exact string `"true"` the
+same way to skip both reusable CI Trivy steps
 (filesystem scan + built-image scan) - added 2026-10-26 after a live
 failure in Trivy's binary installer. All MySchoolHR Trivy scans explicitly
 pin the scanner to `v0.76.1` because the action's default `v0.63.0` release
@@ -86,6 +87,36 @@ the separate staging and production deployment image scans still run.
 Deployment image scans explicitly select the image's Linux architecture,
 so ARM64 images are scanned correctly on GitHub's AMD64 runners. The Docker
 build itself always runs either way.
+
+Both variables are opt-in bypasses. If a variable is missing, empty, set to
+`false`, or has any value other than the exact lowercase string `true`, the
+corresponding checks remain enabled. Add them separately in each private
+service repository under **Settings -> Secrets and variables -> Actions ->
+Variables**. Do not add them to the shared workflow repository's `.env` file.
+
+## Deployment process
+
+For staging, a service workflow on the `staging` branch:
+
+1. Runs the service tests and reusable CI checks.
+2. Reads the pinned image inventory from `myschoolhr-infra` using
+   `INFRA_REPOSITORY_READ_TOKEN` and `MYSCHOOLHR_INFRA_REF`.
+3. Reads the active provider, architecture, registry, deployment role,
+   deployment bucket, SSM document, and manager ID from Infisical.
+4. Builds the service image for the configured architecture.
+5. Runs the staging deployment image scan.
+6. Pushes the image, resolves its digest, and invokes the staging SSM
+   deployment document.
+7. Runs the manager-side health check.
+
+For production, publish a versioned release from `main`. The production
+workflow verifies the release tag, finds the already-tested staging image,
+runs the production deployment image scan, promotes the same digest, reads
+the `prod` Infisical environment, invokes the production SSM document, and
+runs the manager-side health check. It does not rebuild the image.
+
+The `CI_SKIP_LINT` and `CI_SKIP_SCAN` variables only affect reusable CI.
+They do not skip staging or production deployment image scans.
 
 `CLOUD_PROVIDER` (`oci`/`gcp`/`aws`) and `IMAGE_ARCH` (`arm64`/`amd64`) pick
 which registry branch runs and what architecture gets built. **Neither is a
