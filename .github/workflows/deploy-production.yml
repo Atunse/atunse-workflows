@@ -120,21 +120,11 @@ jobs:
           ref: ${{ inputs.version_tag }}
           fetch-depth: 0
 
-      - name: Validate infrastructure inventory revision
-        env:
-          INFRA_REPOSITORY_REF: ${{ vars.MYSCHOOLHR_INFRA_REF }}
-        run: |
-          set -Eeuo pipefail
-          [[ "$INFRA_REPOSITORY_REF" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "::error::Set the organization variable MYSCHOOLHR_INFRA_REF to a full 40-character commit SHA."
-            exit 1
-          }
-
       - name: Check out the private container image inventory
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: MySchoolHR/myschoolhr-infra
-          ref: ${{ vars.MYSCHOOLHR_INFRA_REF }}
+          ref: main
           token: ${{ secrets.INFRA_REPOSITORY_READ_TOKEN }}
           path: .infra-image-inventory
           sparse-checkout: |

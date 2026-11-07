@@ -62,10 +62,13 @@ workflow repository. The service callers currently reference `@main`; pin
 them before relying on the workflows for production because `main` can
 change without a service-repository change.
 
-Configure separate protected `staging` and `production` GitHub Environments.
-Configure `INFRA_REPOSITORY_READ_TOKEN` and `MYSCHOOLHR_INFRA_REF` as
-described in `ONBOARDING.md` so deployment jobs can read the private,
-version-pinned image inventory.
+Configure separate `staging` and `production` GitHub Environments. Configure
+`INFRA_REPOSITORY_READ_TOKEN` as described in `ONBOARDING.md` so deployment
+jobs can read the private image inventory. Staging reads the infra
+repository's `staging` branch; production reads `main`. No
+`MYSCHOOLHR_INFRA_REF` variable is required. Protect the infra `main` branch
+with review requirements because production deployments consume its latest
+inventory commit.
 
 ## Skipping lint/security-scan steps (`CI_SKIP_LINT`, `CI_SKIP_SCAN`)
 
@@ -99,8 +102,9 @@ Variables**. Do not add them to the shared workflow repository's `.env` file.
 For staging, a service workflow on the `staging` branch:
 
 1. Runs the service tests and reusable CI checks.
-2. Reads the pinned image inventory from `myschoolhr-infra` using
-   `INFRA_REPOSITORY_READ_TOKEN` and `MYSCHOOLHR_INFRA_REF`.
+2. Reads the canonical image inventory from `myschoolhr-infra` using
+   `INFRA_REPOSITORY_READ_TOKEN` (staging branch for staging; `main` for
+   production).
 3. Reads the active provider, architecture, registry, deployment role,
    deployment bucket, SSM document, and manager ID from Infisical.
 4. Builds the service image for the configured architecture.

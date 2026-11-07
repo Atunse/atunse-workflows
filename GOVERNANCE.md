@@ -118,9 +118,10 @@ Required on both branches:
   all go through short-lived OIDC tokens.
 - The only GitHub Secret is `INFRA_REPOSITORY_READ_TOKEN`, a fine-grained,
   read-only token for the private `myschoolhr-infra` repository. It lets
-  deployment workflows read the pinned canonical image inventory; it has no
-  cloud permissions. See `ONBOARDING.md` for its scope and the matching
-  `MYSCHOOLHR_INFRA_REF` variable.
+  deployment workflows read the canonical image inventory; it has no cloud
+  permissions. Staging checks out the infra `staging` branch and production
+  checks out `main`, so no `MYSCHOOLHR_INFRA_REF` variable is required. See
+  `ONBOARDING.md` for the token's scope and repository setup.
 - The Swarm SSH key/known_hosts/env-file path lives in Infisical under
   `/shared/infra/swarm`, fetched through OIDC. The Infisical bootstrap
   settings remain non-secret GitHub Variables.
