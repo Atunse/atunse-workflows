@@ -44,10 +44,19 @@ on:
       test_environment:
         required: false
         type: string
+        default: "development"
+      infisical_path:
+        required: false
+        type: string
         default: ""
+      ci_env_slug:
+        required: false
+        type: string
+        default: "development"
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
   ci:
@@ -55,9 +64,23 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      id-token: write
     steps:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Load non-secret service config from Infisical
+        if: inputs.infisical_path != ''
+        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          domain: ${{ vars.INFISICAL_DOMAIN }}
+          env-slug: ${{ inputs.ci_env_slug }}
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          secret-path: ${{ inputs.infisical_path }}
+          export-type: env
 
       - name: Set up Python
         if: inputs.language == 'python'
