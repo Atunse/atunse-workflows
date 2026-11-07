@@ -445,6 +445,8 @@ jobs:
           secret-path: ${{ inputs.infisical_path }}
           recursive: true
           export-type: file
+          # Infisical resolves this from GITHUB_WORKSPACE; an absolute
+          # runner.temp path is incorrectly appended to the workspace.
           file-output-path: ../../_temp/myschoolhr-runtime.env
 
       - name: Authenticate to GCP via Workload Identity Federation (pull)

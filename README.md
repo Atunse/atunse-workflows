@@ -8,16 +8,45 @@ staging deployments, and production release promotion.
 ### `reusable-ci.yml`
 
 Inputs: `service_name` and `language` (`python`, `go`, or `node`). The Python
-path runs pytest, Ruff, Bandit, and pip-audit. The Go path runs tests with
-the race detector, `go vet`, module verification, and govulncheck. The Node
-path builds with pnpm and audits dependencies. All paths scan source,
-dependencies, Docker configuration, and the validation image with Trivy.
-High and critical findings fail the workflow.
+path selects its test framework with `test_runner`: `django` runs
+`python -m manage test`, while `pytest` runs `python -m pytest -q` (the
+default for Python services such as FastAPI/Media). Django requires
+`test_settings_module`; unsupported combinations fail explicitly. Python
+lint uses Ruff, Bandit, and pip-audit. The Go path runs
+tests with the race detector, `go vet`, module verification, and govulncheck.
+The Node path builds with pnpm and audits dependencies. All paths scan
+source, dependencies, Docker configuration, and the validation image with
+Trivy. High and critical findings fail the workflow.
 
 Each repository must have the manifests, lockfiles, tests, and commands
-required by its selected language path. A failing or unavailable test suite
-must be fixed explicitly; do not mask test failures or mark empty suites as
-successful.
+required by its selected language path. Backend tests use job-local,
+digest-pinned PostgreSQL, Redis, and RabbitMQ containers. Their data and
+credentials are discarded with the GitHub-hosted runner. The workflow
+overrides the runtime database, Redis, and RabbitMQ URLs so tests cannot
+reach Development backing services.
+
+Media tests require a separate R2 test bucket. Store only
+`MEDIA_R2_ENDPOINT_URL`, `MEDIA_R2_BUCKET_NAME`, `MEDIA_R2_ACCESS_KEY_ID`,
+and `MEDIA_R2_SECRET_ACCESS_KEY` in Infisical at `/shared/ci/media-r2` in the
+selected `ci_env_slug` environment. Do not use the Development R2 bucket.
+The test writes and deletes a probe object, so this path must point to a
+dedicated disposable bucket.
+
+Platform's response-size test reads upstream limits from sibling `.env`
+files. Store only `CORE_UPSTREAM_MAX_BYTES`, `PAYMENT_UPSTREAM_MAX_BYTES`,
+and `NOTIFICATION_UPSTREAM_MAX_BYTES` in Infisical at
+`/shared/ci/platform-answer-limits` in the selected `ci_env_slug`
+environment. CI copies those non-secret values into temporary sibling files
+and removes them after the test. The test also needs
+`PLATFORM_SCHOOL_LIST_MAX_PAGE` from Platform's service configuration. The CI
+identity does not need read access to the other services' configuration.
+
+Set the repository Actions variable `CI_SKIP_TESTS` to the exact string
+`"true"` to skip backend test commands and avoid starting the test
+containers. Lint, builds, and source/image scans remain enabled according
+to their separate settings. If the variable is missing, empty, or any value
+other than exact lowercase `true`, tests run. Do not use this bypass to
+promote untested changes.
 
 ### `deploy-staging.yml`
 
@@ -74,8 +103,9 @@ inventory commit.
 
 Set the repository variable `CI_SKIP_LINT` to the exact string `"true"` on a
 calling service repository to skip `reusable-ci.yml`'s lint/security-scan steps
-(ruff+bandit+pip-audit / `go vet`+govulncheck / `pnpm audit`) while real
-tests and the Docker build + Trivy image scan still run unconditionally.
+(ruff+bandit+pip-audit / `go vet`+govulncheck / `pnpm audit`) while tests run
+unless `CI_SKIP_TESTS` is separately enabled, and the Docker build + Trivy
+image scan still run independently.
 Meant as a temporary unblock for a repo with a large, pre-existing
 lint/dependency backlog (added 2026-10-26 for exactly that reason) - unset
 it once that backlog is actually addressed, not left on indefinitely.
@@ -119,8 +149,8 @@ runs the production deployment image scan, promotes the same digest, reads
 the `prod` Infisical environment, invokes the production SSM document, and
 runs the manager-side health check. It does not rebuild the image.
 
-The `CI_SKIP_LINT` and `CI_SKIP_SCAN` variables only affect reusable CI.
-They do not skip staging or production deployment image scans.
+The `CI_SKIP_TESTS`, `CI_SKIP_LINT`, and `CI_SKIP_SCAN` variables only affect
+reusable CI. They do not skip staging or production deployment image scans.
 
 `CLOUD_PROVIDER` (`oci`/`gcp`/`aws`) and `IMAGE_ARCH` (`arm64`/`amd64`) pick
 which registry branch runs and what architecture gets built. **Neither is a

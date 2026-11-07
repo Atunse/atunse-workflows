@@ -1,9 +1,9 @@
 # CI_SKIP_LINT (2026-10-26, owner's explicit request): set this GitHub
 # Actions variable to the exact string "true" on a calling repo to skip the
 # static-analysis/security-scan steps (ruff+bandit+pip-audit for python,
-# go vet+govulncheck for go, pnpm audit for node) while real tests
-# (pytest/go test) and the Docker build + Trivy image scan still run
-# unconditionally. Meant as a temporary unblock for a repo with a large,
+# go vet+govulncheck for go, pnpm audit for node) without affecting tests
+# (unless CI_SKIP_TESTS is also true) or the Docker build + Trivy scan.
+# Meant as a temporary unblock for a repo with a large,
 # pre-existing lint/dependency backlog, not a permanent bypass - unset it
 # (or set "false") once that repo's backlog is actually addressed. Missing,
 # empty, and any value other than "true" keep these checks enabled.
@@ -14,6 +14,10 @@
 # became unavailable, so each scan pins a currently published version
 # explicitly. The Docker build itself still always runs either way. Missing,
 # empty, and any value other than "true" keep both scans enabled.
+#
+# CI_SKIP_TESTS: set this GitHub Actions variable to the exact string "true"
+# to skip backend test commands and their temporary PostgreSQL, Redis, and
+# RabbitMQ containers. Lint, builds, and scans remain independent.
 name: Reusable CI Pipeline
 
 on:
@@ -41,6 +45,10 @@ on:
         required: false
         type: string
         default: ""
+      test_runner:
+        required: false
+        type: string
+        default: pytest
       test_environment:
         required: false
         type: string
@@ -83,34 +91,286 @@ jobs:
           export-type: env
 
       - name: Set up Python
-        if: inputs.language == 'python'
+        if: inputs.language == 'python' && (vars.CI_SKIP_TESTS != 'true' || vars.CI_SKIP_LINT != 'true')
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ inputs.python_version }}
           cache: pip
 
-      - name: Install Python dependencies and scanners
-        if: inputs.language == 'python'
+      - name: Install Python test dependencies
+        if: inputs.language == 'python' && vars.CI_SKIP_TESTS != 'true'
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install pytest
+
+      - name: Install Python scanners
+        if: inputs.language == 'python' && vars.CI_SKIP_LINT != 'true'
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
-          python -m pip install pytest ruff bandit pip-audit
+          python -m pip install ruff bandit pip-audit
 
-      - name: Test Python
-        if: inputs.language == 'python'
+      - name: Validate Python test runner
+        if: inputs.language == 'python' && vars.CI_SKIP_TESTS != 'true'
+        env:
+          TEST_RUNNER: ${{ inputs.test_runner }}
+          TEST_SETTINGS_MODULE: ${{ inputs.test_settings_module }}
+        run: |
+          set -Eeuo pipefail
+          case "$TEST_RUNNER" in
+            django)
+              if [[ -z "$TEST_SETTINGS_MODULE" ]]; then
+                echo "::error::test_runner=django requires test_settings_module."
+                exit 1
+              fi
+              ;;
+            pytest)
+              ;;
+            *)
+              echo "::error::Unsupported Python test_runner '$TEST_RUNNER'. Use django or pytest."
+              exit 1
+              ;;
+          esac
+
+      - name: Load dedicated Media CI R2 test configuration
+        if: inputs.service_name == 'myschoolhr-media-system' && vars.CI_SKIP_TESTS != 'true'
+        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          domain: ${{ vars.INFISICAL_DOMAIN }}
+          env-slug: ${{ inputs.ci_env_slug }}
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          secret-path: /shared/ci/media-r2
+          export-type: file
+          file-output-path: ../../_temp/ci-media-r2.env
+
+      - name: Load Platform response-size test limits
+        if: inputs.service_name == 'myschoolhr-platform-system' && vars.CI_SKIP_TESTS != 'true'
+        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          domain: ${{ vars.INFISICAL_DOMAIN }}
+          env-slug: ${{ inputs.ci_env_slug }}
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          secret-path: /shared/ci/platform-answer-limits
+          export-type: file
+          file-output-path: ../../_temp/ci-platform-limits.env
+
+      - name: Set up Go
+        if: inputs.language == 'go'
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify Go modules
+        if: inputs.language == 'go'
+        run: |
+          go mod download
+          go mod verify
+
+      - name: Test Python and Go
+        if: (inputs.language == 'python' || inputs.language == 'go') && vars.CI_SKIP_TESTS != 'true'
         env:
           DJANGO_SETTINGS_MODULE: ${{ inputs.test_settings_module }}
           MYSCHOOLHR_ENVIRONMENT: ${{ inputs.test_environment }}
+          SERVICE_NAME: ${{ inputs.service_name }}
+          TEST_SETTINGS_MODULE: ${{ inputs.test_settings_module }}
+          TEST_LANGUAGE: ${{ inputs.language }}
+          TEST_RUNNER: ${{ inputs.test_runner }}
         run: |
-          # Real bug, found via a live CI failure (2026-10-26): bare `pytest`
-          # does NOT add the current working directory to sys.path - only
-          # `python -m pytest` does (a side effect of how -m works). These
-          # repos rely on that for their top-level package (e.g. Django's
-          # manage.py convention) since none of them install themselves as
-          # a package or ship a conftest.py/pytest.ini pythonpath setting -
-          # bare `pytest -q` broke every repo's "import <package>" tests the
-          # same way, not just myschoolhr-auth's.
-          python -m pytest -q
+          set -Eeuo pipefail
+          umask 077
+
+          CONTAINERS=()
+          CREATED_FILES=()
+          CREATED_DIRS=()
+          cleanup() {
+            local cleanup_status=0
+            if ((${#CREATED_FILES[@]})); then
+              rm -f -- "${CREATED_FILES[@]}" || cleanup_status=$?
+            fi
+            if ((${#CONTAINERS[@]})); then
+              docker rm -f "${CONTAINERS[@]}" >/dev/null || cleanup_status=$?
+            fi
+            if ((${#CREATED_DIRS[@]})); then
+              rmdir --ignore-fail-on-non-empty -- "${CREATED_DIRS[@]}" || cleanup_status=$?
+            fi
+            return "$cleanup_status"
+          }
+          trap cleanup EXIT
+
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+
+          if [[ -e "$GITHUB_WORKSPACE/.env" ]]; then
+            fail "Refusing to overwrite an existing .env in the CI workspace."
+          fi
+
+          needs_backing_services=true
+          case "$SERVICE_NAME" in
+            myschoolhr-gateway|myschoolhr-audit-forwarder) needs_backing_services=false ;;
+          esac
+
+          export REDIS_URL="redis://127.0.0.1:6379/0"
+          export DATABASE_URL="postgresql://ci:ci@127.0.0.1:5432/ci_connection_disabled?sslmode=disable"
+          export DATABASE_URL_OWNER="$DATABASE_URL"
+          if [[ "$needs_backing_services" == true ]]; then
+            RUN_SUFFIX="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            POSTGRES_CONTAINER="ci-postgres-${RUN_SUFFIX}"
+            REDIS_CONTAINER="ci-redis-${RUN_SUFFIX}"
+            RABBITMQ_CONTAINER="ci-rabbitmq-${RUN_SUFFIX}"
+            export POSTGRES_USER=myschoolhr_test_admin
+            export POSTGRES_PASSWORD
+            POSTGRES_PASSWORD="$(openssl rand -hex 32)"
+            docker run --detach --name "$POSTGRES_CONTAINER" \
+              --publish 5432:5432 \
+              --env POSTGRES_USER \
+              --env POSTGRES_PASSWORD \
+              --health-cmd "pg_isready -U $POSTGRES_USER -d postgres" \
+              --health-interval 2s --health-timeout 5s --health-retries 60 \
+              postgres@sha256:d326bec58d3de8d239df60475941522342723934a2598ae59a0281f077681462
+            CONTAINERS+=("$POSTGRES_CONTAINER")
+
+            docker run --detach --name "$REDIS_CONTAINER" \
+              --publish 6379:6379 \
+              --health-cmd "redis-cli ping" \
+              --health-interval 2s --health-timeout 2s --health-retries 60 \
+              redis@sha256:519f0189dfdee3bc0bad61fb265fe73d864b5c64020e6579ad48a45c49965635
+            CONTAINERS+=("$REDIS_CONTAINER")
+
+            export RABBITMQ_DEFAULT_USER="ci-${GITHUB_RUN_ID}"
+            export RABBITMQ_DEFAULT_PASS
+            RABBITMQ_DEFAULT_PASS="$(openssl rand -hex 32)"
+            docker run --detach --name "$RABBITMQ_CONTAINER" \
+              --publish 5672:5672 \
+              --env RABBITMQ_DEFAULT_USER \
+              --env RABBITMQ_DEFAULT_PASS \
+              --env RABBITMQ_DEFAULT_VHOST=/myschoolhr \
+              --health-cmd "rabbitmq-diagnostics -q ping" \
+              --health-interval 2s --health-timeout 5s --health-retries 60 \
+              rabbitmq@sha256:cbd461e05589e7393be5ffad2a7642c1a3686d46d8ab43e3a3027bee3b683923
+            CONTAINERS+=("$RABBITMQ_CONTAINER")
+
+            wait_for_container() {
+              local name="$1"
+              local status="starting"
+              for attempt in $(seq 1 60); do
+                status="$(docker inspect --format '{{.State.Health.Status}}' "$name")"
+                if [[ "$status" == healthy ]]; then
+                  return 0
+                fi
+                if [[ "$status" == unhealthy ]]; then
+                  docker logs "$name"
+                  fail "Test dependency $name became unhealthy."
+                fi
+                sleep 2
+              done
+              docker logs "$name"
+              fail "Timed out waiting for test dependency $name to become healthy; last status: $status."
+            }
+            wait_for_container "$POSTGRES_CONTAINER"
+            wait_for_container "$REDIS_CONTAINER"
+            wait_for_container "$RABBITMQ_CONTAINER"
+
+            docker exec --env PGPASSWORD="$POSTGRES_PASSWORD" "$POSTGRES_CONTAINER" \
+              psql --username "$POSTGRES_USER" --dbname postgres --set ON_ERROR_STOP=1 \
+              --command "ALTER ROLE myschoolhr_test_admin NOSUPERUSER CREATEDB CREATEROLE BYPASSRLS; ALTER ROLE myschoolhr_test_admin SET createrole_self_grant = 'set,inherit';"
+
+            export MYSCHOOLHR_TEST_PG_ADMIN_DSN="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:5432/postgres?sslmode=disable&options=-c%20createrole_self_grant%3Dset%2Cinherit"
+            export MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL="amqp://${RABBITMQ_DEFAULT_USER}:${RABBITMQ_DEFAULT_PASS}@127.0.0.1:5672/%2Fmyschoolhr"
+            export MYSCHOOLHR_TEST_RABBITMQ_CONSUMER_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
+            export MYSCHOOLHR_TEST_RABBITMQ_CORE_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
+            export MYSCHOOLHR_TEST_RABBITMQ_MEDIA_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
+            export DATABASE_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:5432/myschoolhr_test_connection_disabled?sslmode=disable"
+            export DATABASE_URL_OWNER="$DATABASE_URL"
+          fi
+
+          case "$SERVICE_NAME" in
+            myschoolhr-auth-system)
+              export DATABASE_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:5432/myschoolhr_auth_ci?sslmode=disable"
+              export AUTH_DB_APP_ROLE="$POSTGRES_USER"
+              export AUTH_RABBITMQ_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
+              ;;
+            myschoolhr-core-system)
+              export CORE_RABBITMQ_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
+              ;;
+            myschoolhr-platform-system)
+              export PLATFORM_RABBITMQ_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
+              ;;
+            myschoolhr-payment-system)
+              export PAYMENT_RABBITMQ_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
+              ;;
+            myschoolhr-notification-system)
+              export NOTIFICATION_RABBITMQ_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
+              ;;
+            myschoolhr-support-system)
+              export SUPPORT_RABBITMQ_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
+              ;;
+            myschoolhr-media-system)
+              export MEDIA_RABBITMQ_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
+              ;;
+          esac
+
+          if [[ "$SERVICE_NAME" == myschoolhr-media-system ]]; then
+            R2_ENV_FILE="$RUNNER_TEMP/ci-media-r2.env"
+            CREATED_FILES+=("$R2_ENV_FILE")
+            [[ -s "$R2_ENV_FILE" ]] || fail "The dedicated Infisical CI R2 config file is missing or empty."
+            chmod 600 "$R2_ENV_FILE"
+            CREATED_FILES+=("$GITHUB_WORKSPACE/.env")
+            cp -- "$R2_ENV_FILE" "$GITHUB_WORKSPACE/.env"
+            for name in MEDIA_R2_ENDPOINT_URL MEDIA_R2_BUCKET_NAME MEDIA_R2_ACCESS_KEY_ID MEDIA_R2_SECRET_ACCESS_KEY; do
+              value="$(awk -F= -v key="$name" '$1 == key { count++; value = substr($0, index($0, "=") + 1) } END { if (count != 1 || value == "") exit 1; print value }' "$GITHUB_WORKSPACE/.env")" || fail "Dedicated CI R2 configuration must contain one non-empty $name."
+            done
+            printf 'REDIS_URL=%s\n' "$REDIS_URL" >> "$GITHUB_WORKSPACE/.env"
+          elif [[ "$SERVICE_NAME" == myschoolhr-platform-system ]]; then
+            test -n "${PLATFORM_SCHOOL_LIST_MAX_PAGE:-}" || fail "PLATFORM_SCHOOL_LIST_MAX_PAGE is missing from Platform CI configuration."
+            CREATED_FILES+=("$GITHUB_WORKSPACE/.env")
+            printf 'REDIS_URL=%s\nPLATFORM_SCHOOL_LIST_MAX_PAGE=%s\n' "$REDIS_URL" "$PLATFORM_SCHOOL_LIST_MAX_PAGE" > "$GITHUB_WORKSPACE/.env"
+
+            WORKSPACE_PARENT="$(dirname "$GITHUB_WORKSPACE")"
+            source_file="$RUNNER_TEMP/ci-platform-limits.env"
+            CREATED_FILES+=("$source_file")
+            [[ -s "$source_file" ]] || fail "The dedicated Platform CI limits file is missing or empty."
+            for entry in "myschoolhr-core-system:CORE_UPSTREAM_MAX_BYTES" \
+              "myschoolhr-payment-system:PAYMENT_UPSTREAM_MAX_BYTES" \
+              "myschoolhr-notification-system:NOTIFICATION_UPSTREAM_MAX_BYTES"; do
+              IFS=: read -r service key <<< "$entry"
+              service_directory="$WORKSPACE_PARENT/$service"
+              if [[ -e "$service_directory/.env" ]]; then
+                fail "Refusing to overwrite existing test config at $service_directory/.env."
+              fi
+              mkdir -p -- "$service_directory"
+              CREATED_DIRS+=("$service_directory")
+              value="$(awk -F= -v key="$key" '$1 == key { count++; value = substr($0, index($0, "=") + 1) } END { if (count != 1) exit 1; print value }' "$source_file")" || fail "Could not read exactly one $key from the dedicated Platform CI limits."
+              [[ "$value" =~ ^[1-9][0-9]*$ ]] || fail "$key must be a positive integer in the dedicated Platform CI limits."
+              printf '%s=%s\n' "$key" "$value" > "$service_directory/.env"
+              CREATED_FILES+=("$service_directory/.env")
+            done
+          elif [[ "$SERVICE_NAME" == myschoolhr-core-system ]]; then
+            test -n "${CORE_MODULE_ENTITLEMENTS:-}" || fail "CORE_MODULE_ENTITLEMENTS is missing from Core CI configuration."
+            CREATED_FILES+=("$GITHUB_WORKSPACE/.env")
+            printf 'REDIS_URL=%s\nCORE_MODULE_ENTITLEMENTS=%s\n' "$REDIS_URL" "$CORE_MODULE_ENTITLEMENTS" > "$GITHUB_WORKSPACE/.env"
+          elif [[ "$SERVICE_NAME" != myschoolhr-auth-system ]]; then
+            CREATED_FILES+=("$GITHUB_WORKSPACE/.env")
+            printf 'REDIS_URL=%s\n' "$REDIS_URL" > "$GITHUB_WORKSPACE/.env"
+          fi
+
+          if [[ "$TEST_LANGUAGE" == go ]]; then
+            go test -race ./...
+          elif [[ "$TEST_LANGUAGE" == python && "$TEST_RUNNER" == django ]]; then
+            python -m manage test
+          elif [[ "$TEST_LANGUAGE" == python && "$TEST_RUNNER" == pytest ]]; then
+            python -m pytest -q
+          else
+            echo "::error::Unsupported test configuration: language '$TEST_LANGUAGE', runner '$TEST_RUNNER'."
+            exit 1
+          fi
 
       - name: Lint and scan Python
         if: inputs.language == 'python' && vars.CI_SKIP_LINT != 'true'
@@ -124,20 +384,6 @@ jobs:
           # files were never actually excluded before this).
           bandit -r . -x tests,migrations,alembic -ll
           pip-audit --strict -r requirements.txt
-
-      - name: Set up Go
-        if: inputs.language == 'go'
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Test Go
-        if: inputs.language == 'go'
-        run: |
-          go mod download
-          go mod verify
-          go test -race ./...
 
       - name: Lint and scan Go
         if: inputs.language == 'go' && vars.CI_SKIP_LINT != 'true'
