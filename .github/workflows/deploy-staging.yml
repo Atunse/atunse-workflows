@@ -76,18 +76,19 @@ jobs:
           secret-path: /shared/infra
           export-type: env
 
-      # GitHub vars hold non-secret workflow configuration such as Infisical
-      # OIDC bootstrap settings. Values fetched from Infisical are masked
-      # runtime environment variables, not GitHub vars/secrets. Do not relay
-      # fetched values through job outputs or logs.
+      # Keep the staging deployment gate in GitHub Actions, just like the
+      # production manual gate. The environment variable is set on the
+      # GitHub Environment/Repository config, not fetched from Infisical.
       - name: Evaluate availability
         id: check
+        env:
+          STAGING_INFRA_ENABLED: ${{ vars.STAGING_INFRA_ENABLED }}
         run: |
           set -Eeuo pipefail
           if [[ "${STAGING_INFRA_ENABLED:-}" == "true" ]]; then
             echo "decision=deploy" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::Staging Swarm infrastructure is not currently provisioned (myschoolhr-infra's staging_worker_enabled is off) - skipping the staging deployment for ${{ inputs.service_name }}."
+            echo "::notice::Staging Swarm infrastructure is not currently provisioned (STAGING_INFRA_ENABLED is not true on GitHub Actions) - skipping the staging deployment for ${{ inputs.service_name }}."
             echo "decision=skip" >> "$GITHUB_OUTPUT"
           fi
 
