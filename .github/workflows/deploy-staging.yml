@@ -44,6 +44,9 @@ jobs:
   ci:
     if: github.ref == 'refs/heads/staging'
     name: Validate candidate before staging deployment
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/reusable-ci.yml
     with:
       service_name: ${{ inputs.service_name }}

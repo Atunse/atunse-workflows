@@ -52,7 +52,7 @@ on:
       ci_env_slug:
         required: false
         type: string
-        default: "development"
+        default: "dev"
 
 permissions:
   contents: read
