@@ -445,9 +445,9 @@ jobs:
           secret-path: ${{ inputs.infisical_path }}
           recursive: true
           export-type: file
-          # Infisical resolves this from GITHUB_WORKSPACE; an absolute
-          # runner.temp path is incorrectly appended to the workspace.
-          file-output-path: ../../_temp/myschoolhr-runtime.env
+          # Infisical writes this path beneath GITHUB_WORKSPACE without
+          # normalizing parent-directory segments.
+          file-output-path: myschoolhr-runtime.env
 
       - name: Authenticate to GCP via Workload Identity Federation (pull)
         if: steps.config.outputs.cloud_provider == 'gcp'
@@ -469,7 +469,7 @@ jobs:
           HEALTHCHECK_URL: ${{ inputs.healthcheck_url }}
           ADDITIONAL_SWARM_SERVICES: ${{ inputs.additional_swarm_services }}
           IMAGE_REF: ${{ steps.image.outputs.name }}@${{ steps.image.outputs.digest }}
-          RUNTIME_ENV_FILE: ${{ runner.temp }}/myschoolhr-runtime.env
+          RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
           VERSION_TAG: ${{ inputs.version_tag }}
           SERVICE_NAME: ${{ inputs.service_name }}
           RELEASE_COMMIT: ${{ steps.release.outputs.commit }}
@@ -478,7 +478,7 @@ jobs:
           SSH=()
           DOCKER_CONFIG_PATH=""
           cleanup_deploy_files() {
-            rm -f "$RUNNER_TEMP/myschoolhr-runtime.env" "$RUNNER_TEMP/swarm-key" "$RUNNER_TEMP/known-hosts"
+            rm -f "$RUNTIME_ENV_FILE" "$RUNNER_TEMP/swarm-key" "$RUNNER_TEMP/known-hosts"
             if [[ -n "$DOCKER_CONFIG_PATH" ]] && ((${#SSH[@]})); then
               if ! "${SSH[@]}" "rm -rf -- '$DOCKER_CONFIG_PATH'"; then
                 echo "::warning::Could not remove the temporary remote Docker credential directory."
@@ -675,7 +675,7 @@ jobs:
           IMAGE_VARIABLE: ${{ inputs.image_variable }}
           HEALTHCHECK_URL: ${{ inputs.healthcheck_url }}
           IMAGE_REF: ${{ steps.image.outputs.name }}@${{ steps.image.outputs.digest }}
-          RUNTIME_ENV_FILE: ${{ runner.temp }}/myschoolhr-runtime.env
+          RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
           SWARM_ENV_FILE: ${{ env.SWARM_PROD_ENV_FILE }}
           SWARM_DOCKER_NETWORK: ${{ env.SWARM_PROD_NETWORK }}
           DEPLOY_ENVIRONMENT: production
