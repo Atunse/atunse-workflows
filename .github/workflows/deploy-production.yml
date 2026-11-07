@@ -445,7 +445,7 @@ jobs:
           secret-path: ${{ inputs.infisical_path }}
           recursive: true
           export-type: file
-          file-output-path: ${{ runner.temp }}/myschoolhr-runtime.env
+          file-output-path: ../../_temp/myschoolhr-runtime.env
 
       - name: Authenticate to GCP via Workload Identity Federation (pull)
         if: steps.config.outputs.cloud_provider == 'gcp'
