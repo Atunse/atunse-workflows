@@ -237,6 +237,11 @@ jobs:
               missing_names+=("$name")
             fi
           done
+          if [[ "$CLOUD_PROVIDER" == "aws" ]]; then
+            if ! value="$(printenv HEALTHCHECK_IMAGE)" || [[ -z "$value" ]]; then
+              missing_names+=(HEALTHCHECK_IMAGE)
+            fi
+          fi
           if ((${#missing_names[@]})); then
             echo "::error::Required production environment secrets/variables not configured: ${missing_names[*]}"
             exit 1
@@ -261,6 +266,10 @@ jobs:
               }
               [[ "$AWS_DEPLOY_DOCUMENT_NAME" =~ ^[A-Za-z0-9_.-]{1,128}$ ]] || {
                 echo "::error::AWS_DEPLOY_DOCUMENT_NAME must be the restricted SSM document name output by Terraform."
+                exit 1
+              }
+              [[ "$HEALTHCHECK_IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9./:_-]*@sha256:[a-f0-9]{64}$ ]] || {
+                echo "::error::HEALTHCHECK_IMAGE in Infisical production must be an image reference pinned by sha256 digest."
                 exit 1
               }
               ;;
@@ -678,6 +687,7 @@ jobs:
           RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
           SWARM_ENV_FILE: ${{ env.SWARM_PROD_ENV_FILE }}
           SWARM_DOCKER_NETWORK: ${{ env.SWARM_PROD_NETWORK }}
+          HEALTHCHECK_IMAGE: ${{ env.HEALTHCHECK_IMAGE }}
           DEPLOY_ENVIRONMENT: production
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_SHA: ${{ github.sha }}
@@ -762,6 +772,7 @@ jobs:
           }
           jq -n \
             --arg swarm_env_file "$SWARM_ENV_FILE" \
+            --arg healthcheck_image "$HEALTHCHECK_IMAGE" \
             --arg image_ref "$IMAGE_REF" \
             --arg secret_variable "$SECRET_VARIABLE" \
             --arg image_variable "$IMAGE_VARIABLE" \
@@ -773,7 +784,7 @@ jobs:
             --arg service "$SWARM_SERVICE" \
             --arg additional "$ADDITIONAL_SWARM_SERVICES" \
             --arg environment "$DEPLOY_ENVIRONMENT" \
-            '{swarm_env_file:$swarm_env_file,image_ref:$image_ref,secret_variable:$secret_variable,image_variable:$image_variable,healthcheck_url:$healthcheck_url,registry:$registry,region:$region,docker_network:$docker_network,environment:$environment,secret_name:$secret_name,services:([$service]+($additional|split("\n")|map(select(length>0))))}' \
+            '{swarm_env_file:$swarm_env_file,healthcheck_image:$healthcheck_image,image_ref:$image_ref,secret_variable:$secret_variable,image_variable:$image_variable,healthcheck_url:$healthcheck_url,registry:$registry,region:$region,docker_network:$docker_network,environment:$environment,secret_name:$secret_name,services:([$service]+($additional|split("\n")|map(select(length>0))))}' \
             > "$workdir/context.json"
           install -m 600 "$RUNTIME_ENV_FILE" "$workdir/runtime.env"
           aws s3 cp "$workdir/context.json" "s3://${AWS_DEPLOYMENT_BUCKET}/${object_key}.context.json" \
