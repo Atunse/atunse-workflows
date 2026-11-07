@@ -447,7 +447,7 @@ jobs:
           export-type: file
           # Infisical writes this path beneath GITHUB_WORKSPACE without
           # normalizing parent-directory segments.
-          file-output-path: myschoolhr-runtime.env
+          file-output-path: /myschoolhr-runtime.env
 
       - name: Authenticate to GCP via Workload Identity Federation (pull)
         if: steps.config.outputs.cloud_provider == 'gcp'
