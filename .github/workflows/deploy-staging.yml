@@ -76,21 +76,29 @@ jobs:
           secret-path: /shared/infra
           export-type: env
 
-      # Keep the staging deployment gate in GitHub Actions, just like the
-      # production manual gate. The environment variable is set on the
-      # GitHub Environment/Repository config, not fetched from Infisical.
+      # This value is exported by the preceding Infisical step and is the
+      # Terraform-managed source of truth for staging availability.
       - name: Evaluate availability
         id: check
-        env:
-          STAGING_INFRA_ENABLED: ${{ vars.STAGING_INFRA_ENABLED }}
         run: |
           set -Eeuo pipefail
-          if [[ "${STAGING_INFRA_ENABLED:-}" == "true" ]]; then
-            echo "decision=deploy" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::Staging Swarm infrastructure is not currently provisioned (STAGING_INFRA_ENABLED is not true on GitHub Actions) - skipping the staging deployment for ${{ inputs.service_name }}."
-            echo "decision=skip" >> "$GITHUB_OUTPUT"
+          if [[ ! -v STAGING_INFRA_ENABLED ]]; then
+            echo "::error::STAGING_INFRA_ENABLED is missing from Infisical /shared/infra in the staging environment."
+            exit 1
           fi
+          case "$STAGING_INFRA_ENABLED" in
+            true)
+              echo "decision=deploy" >> "$GITHUB_OUTPUT"
+              ;;
+            false)
+              echo "::notice::Staging Swarm infrastructure is not currently provisioned (STAGING_INFRA_ENABLED is false in Infisical) - skipping the staging deployment for ${{ inputs.service_name }}."
+              echo "decision=skip" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::STAGING_INFRA_ENABLED in Infisical must be exactly true or false."
+              exit 1
+              ;;
+          esac
 
   build-scan-deploy:
     if: github.ref == 'refs/heads/staging' && needs.check-staging-infra.outputs.decision == 'deploy'
