@@ -50,7 +50,7 @@ concurrency:
 
 jobs:
   ci:
-    if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main'
+    if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main' && !startsWith(github.head_ref, 'release/')
     name: Validate candidate before staging deployment
     permissions:
       contents: read
@@ -64,7 +64,7 @@ jobs:
       validate_container: false
 
   check-staging-infra:
-    if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main'
+    if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main' && !startsWith(github.head_ref, 'release/')
     name: Check whether staging infrastructure is provisioned
     runs-on: ubuntu-latest
     environment: staging
@@ -111,7 +111,7 @@ jobs:
           esac
 
   build-scan-deploy:
-    if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main' && needs.check-staging-infra.outputs.decision == 'deploy'
+    if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main' && !startsWith(github.head_ref, 'release/') && needs.check-staging-infra.outputs.decision == 'deploy'
     name: Build, scan, and deploy ${{ inputs.service_name }} to staging
     runs-on: ubuntu-latest
     environment: staging

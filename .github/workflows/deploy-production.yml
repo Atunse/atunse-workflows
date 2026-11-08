@@ -3,7 +3,10 @@ name: Reusable Production Promotion
 on:
   workflow_call:
     inputs:
-      version_tag:
+      release_branch:
+        required: true
+        type: string
+      release_commit:
         required: true
         type: string
       service_name:
@@ -42,7 +45,13 @@ concurrency:
 
 jobs:
   check-production-infra:
-    if: (github.event_name == 'release' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.merged == true &&
+       github.base_ref == 'main' &&
+       startsWith(github.head_ref, 'release/')) ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == 'refs/heads/main')
     name: Check whether production infrastructure is provisioned
     runs-on: ubuntu-latest
     environment: production
@@ -87,25 +96,33 @@ jobs:
       # Environment protection rules are gated the same way). A running job
       # cannot pause mid-execution for approval without that paid feature -
       # the only real substitute is requiring a separate, deliberate trigger
-      # action instead of letting a published release auto-deploy.
+      # action instead of letting a merged release PR auto-deploy.
       #
       # Set PRODUCTION_MANUAL_GATE_REQUIRED=true on the production Environment
       # while on this plan. The day Required Reviewers becomes available,
-      # flip it to "false" (or unset it) - nothing else here needs to change,
-      # publishing a release goes back to deploying immediately.
+      # flip it to "false" (or unset it) - merging a release PR goes back to
+      # deploying immediately.
       - name: Evaluate manual confirmation gate
         id: gate
         run: |
           set -Eeuo pipefail
-          if [[ "${{ github.event_name }}" == "release" && "${{ vars.PRODUCTION_MANUAL_GATE_REQUIRED }}" == "true" ]]; then
-            echo "::notice::Production deploy gate: publishing a release does not deploy by itself while PRODUCTION_MANUAL_GATE_REQUIRED=true (no native reviewer approval available on this GitHub plan). Re-run this workflow manually via 'workflow_dispatch' with version_tag=${{ inputs.version_tag }} to confirm and actually deploy ${{ inputs.service_name }}."
+          if [[ "${{ github.event_name }}" == "pull_request" && "${{ vars.PRODUCTION_MANUAL_GATE_REQUIRED }}" == "true" ]]; then
+            echo "::notice::Production deploy gate: the merged release branch is held while PRODUCTION_MANUAL_GATE_REQUIRED=true. Run this workflow manually from main with release_branch and release_commit from the merged PR to confirm deployment of ${{ inputs.service_name }}."
             echo "decision=hold" >> "$GITHUB_OUTPUT"
           else
             echo "decision=proceed" >> "$GITHUB_OUTPUT"
           fi
 
   promote-and-deploy:
-    if: ((github.event_name == 'release' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && needs.check-production-infra.outputs.infra_decision == 'deploy' && needs.check-production-infra.outputs.gate_decision == 'proceed'
+    if: >-
+      ((github.event_name == 'pull_request' &&
+        github.event.pull_request.merged == true &&
+        github.base_ref == 'main' &&
+        startsWith(github.head_ref, 'release/')) ||
+       (github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/main')) &&
+      needs.check-production-infra.outputs.infra_decision == 'deploy' &&
+      needs.check-production-infra.outputs.gate_decision == 'proceed'
     name: Promote and deploy ${{ inputs.service_name }} to production
     runs-on: ubuntu-latest
     environment: production
@@ -114,10 +131,10 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - name: Check out release tag
+      - name: Check out release branch candidate
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.version_tag }}
+          ref: ${{ inputs.release_commit }}
           fetch-depth: 0
 
       - name: Check out the private container image inventory
@@ -145,23 +162,53 @@ jobs:
             --repository "$GITHUB_REPOSITORY" \
             --service-name "$SERVICE_NAME" >> "$GITHUB_OUTPUT"
 
-      - name: Validate release tag and source branch
+      - name: Validate release branch candidate
         id: release
         env:
-          VERSION_TAG: ${{ inputs.version_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_MERGED: ${{ github.event.pull_request.merged }}
+          EVENT_BASE_REF: ${{ github.base_ref }}
+          EVENT_HEAD_REF: ${{ github.head_ref }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RELEASE_BRANCH: ${{ inputs.release_branch }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
         run: |
           set -Eeuo pipefail
-          [[ "$VERSION_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-            echo "::error::Release tag '$VERSION_TAG' must use the vMAJOR.MINOR.PATCH format."
+          [[ "$RELEASE_BRANCH" =~ ^release/[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::Release branch '$RELEASE_BRANCH' must use release/MAJOR.MINOR.PATCH."
             exit 1
           }
-          COMMIT_SHA="$(git rev-parse "${VERSION_TAG}^{commit}")"
-          git fetch --no-tags origin main staging
-          git merge-base --is-ancestor "$COMMIT_SHA" origin/main || {
-            echo "::error::Release tag '$VERSION_TAG' does not point to a commit merged into main."
+          [[ "$RELEASE_COMMIT" =~ ^[a-f0-9]{40,64}$ ]] || {
+            echo "::error::Release branch commit must be a full Git commit SHA."
             exit 1
           }
-          echo "commit=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            [[ "$EVENT_MERGED" == "true" && "$EVENT_BASE_REF" == "main" ]] || {
+              echo "::error::Production promotion requires a merged PR targeting main."
+              exit 1
+            }
+            [[ "$EVENT_HEAD_REF" == "$RELEASE_BRANCH" && "$EVENT_HEAD_SHA" == "$RELEASE_COMMIT" ]] || {
+              echo "::error::Release branch and commit inputs do not match the merged PR source."
+              exit 1
+            }
+          else
+            git fetch --no-tags origin \
+              "refs/heads/${RELEASE_BRANCH}:refs/remotes/origin/${RELEASE_BRANCH}" \
+              "refs/heads/main:refs/remotes/origin/main"
+            BRANCH_SHA="$(git rev-parse "refs/remotes/origin/${RELEASE_BRANCH}")"
+            [[ "$BRANCH_SHA" == "$RELEASE_COMMIT" ]] || {
+              echo "::error::Release branch $RELEASE_BRANCH now points to $BRANCH_SHA, not the requested commit $RELEASE_COMMIT."
+              exit 1
+            }
+            git merge-base --is-ancestor "$RELEASE_COMMIT" refs/remotes/origin/main || {
+              echo "::error::The requested release commit has not been merged into main. Only run manual production promotion after the release PR is merged."
+              exit 1
+            }
+          fi
+          RELEASE_VERSION="${RELEASE_BRANCH#release/}"
+          echo "commit=$RELEASE_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "version=$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "image_tag=release-$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
 
       # Shared deploy/Swarm values are maintained directly in Infisical.
       # The action exports them as masked runtime environment variables;
@@ -366,7 +413,7 @@ jobs:
           CLOUD_PROVIDER: ${{ steps.config.outputs.cloud_provider }}
           CANONICAL_IMAGE_NAME: ${{ steps.image_inventory.outputs.image_name }}
           RELEASE_COMMIT: ${{ steps.release.outputs.commit }}
-          VERSION_TAG: ${{ inputs.version_tag }}
+          RELEASE_BRANCH: ${{ inputs.release_branch }}
         run: |
           set -euo pipefail
           case "$CLOUD_PROVIDER" in
@@ -377,8 +424,11 @@ jobs:
             aws) IMAGE_NAME="${AWS_REGISTRY}/${CANONICAL_IMAGE_NAME}" ;;
           esac
           STAGING_TAG="sha-${RELEASE_COMMIT}"
-          docker buildx imagetools inspect "${IMAGE_NAME}:${STAGING_TAG}" \
-            --format '{{json .Manifest}}' > "$RUNNER_TEMP/staging-manifest.json"
+          if ! docker buildx imagetools inspect "${IMAGE_NAME}:${STAGING_TAG}" \
+            --format '{{json .Manifest}}' > "$RUNNER_TEMP/staging-manifest.json"; then
+            echo "::error::Release branch ${RELEASE_BRANCH} points to commit ${RELEASE_COMMIT}, which staging never built. Confirm the branch was cut at the exact staging-deployed commit and that registry access is available."
+            exit 1
+          fi
           DIGEST="$(jq -er '.digest' "$RUNNER_TEMP/staging-manifest.json")"
           [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || {
             echo "::error::Could not resolve the immutable staging image digest for $STAGING_TAG."
@@ -417,20 +467,20 @@ jobs:
           ignore-unfixed: true
           exit-code: "1"
 
-      - name: Add semantic release tag without rebuilding
+      - name: Add release image alias without rebuilding
         env:
           IMAGE_NAME: ${{ steps.image.outputs.name }}
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
-          VERSION_TAG: ${{ inputs.version_tag }}
+          RELEASE_IMAGE_TAG: ${{ steps.release.outputs.image_tag }}
         run: |
           set -euo pipefail
           docker buildx imagetools create \
-            --tag "${IMAGE_NAME}:${VERSION_TAG}" \
+            --tag "${IMAGE_NAME}:${RELEASE_IMAGE_TAG}" \
             --metadata-file "$RUNNER_TEMP/promotion-metadata.json" \
             "${IMAGE_NAME}@${IMAGE_DIGEST}"
           RELEASE_DIGEST="$(jq -er '."containerimage.descriptor".digest' "$RUNNER_TEMP/promotion-metadata.json")"
           if [[ "$RELEASE_DIGEST" != "$IMAGE_DIGEST" ]]; then
-            echo "::error::Release tag resolved to $RELEASE_DIGEST, not staged digest $IMAGE_DIGEST."
+            echo "::error::Release image alias resolved to $RELEASE_DIGEST, not staged digest $IMAGE_DIGEST."
             exit 1
           fi
 
@@ -479,7 +529,6 @@ jobs:
           ADDITIONAL_SWARM_SERVICES: ${{ inputs.additional_swarm_services }}
           IMAGE_REF: ${{ steps.image.outputs.name }}@${{ steps.image.outputs.digest }}
           RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
-          VERSION_TAG: ${{ inputs.version_tag }}
           SERVICE_NAME: ${{ inputs.service_name }}
           RELEASE_COMMIT: ${{ steps.release.outputs.commit }}
         run: |

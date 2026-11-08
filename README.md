@@ -62,18 +62,21 @@ GitHub OIDC, and deploys the digest to the staging Swarm service. A
 manager-side health check gates completion. `additional_swarm_services` can
 target a related worker that shares the same image and runtime configuration.
 The caller runs only for a merged pull request into `staging` whose source
-branch is neither `staging` nor `main`. It checks out and tags the pull
-request's `merge_commit_sha`; the deployment's temporary secret and object
-identifiers use that same commit SHA.
+branch is neither `staging`, `main`, nor `release/*`. It checks out and tags
+the pull request's `merge_commit_sha`; the deployment's temporary secret and
+object identifiers use that same commit SHA.
 
 ### `deploy-production.yml`
 
-The caller supplies `version_tag`, `service_name`, `swarm_service`,
-`infisical_path`, `secret_variable`, `image_variable`, and `healthcheck_url`.
-The workflow requires a `vMAJOR.MINOR.PATCH` release tag whose commit is on
-`main`. It resolves and scans the matching staging image using the same
-canonical image name, tags the same digest for release without rebuilding,
-fetches production configuration through OIDC, and deploys by digest. A
+The caller supplies `release_branch`, `release_commit`, `service_name`,
+`swarm_service`, `infisical_path`, `secret_variable`, `image_variable`, and
+`healthcheck_url`. Production runs after a merged `release/x.y.z` PR into
+`main`, or by manual dispatch from `main` for the confirmation gate. It
+validates the branch and commit, requires the matching `sha-${RELEASE_COMMIT}`
+staging image, scans it, adds a `release-x.y.z` image alias without
+rebuilding, fetches production configuration through OIDC, and deploys by
+digest. Manual dispatch also verifies that the release branch still points
+to the requested commit and that the commit is merged into `main`. A
 manager-side health check gates completion. `additional_swarm_services`
 supports related workers.
 
@@ -84,18 +87,20 @@ be promoted by this workflow.
 
 ### `create-release.yml`
 
-Creates a draft release from `main`; a release manager should verify the
-version and notes before publishing it. Publishing the release triggers
-production promotion.
+Cuts `release/x.y.z` at a supplied commit only when the commit is on
+`staging` and a successful staging deployment job exists for that exact
+commit. It refuses to cut a release when staging infrastructure was disabled
+and deployment was skipped. Run the caller from the `staging` branch after
+staging deployment succeeds. The workflow does not open or merge the PR;
+create a PR from the new release branch to `main`.
 
 ## Caller setup
 
 Each service repository should call the reusable workflows from its own
 `.github/workflows/` directory and pass the service-specific arguments.
 Use an immutable version tag or commit SHA when referencing this shared
-workflow repository. The service callers currently reference `@main`; pin
-them before relying on the workflows for production because `main` can
-change without a service-repository change.
+workflow repository. Current service callers reference `@v1`; update and
+validate those pins together when releasing a new shared workflow version.
 
 Configure separate `staging` and `production` GitHub Environments. Configure
 `INFRA_REPOSITORY_READ_TOKEN` as described in `ONBOARDING.md` so deployment
@@ -135,7 +140,8 @@ Variables**. Do not add them to the shared workflow repository's `.env` file.
 
 ## Deployment process
 
-For staging, a service workflow on the `staging` branch:
+For staging, a feature or fix PR runs CI before merge. After it is merged
+into `staging`, the deployment workflow runs CI again on the merge result:
 
 1. Runs the service tests and reusable CI checks.
 2. Reads the canonical image inventory from `myschoolhr-infra` using
@@ -149,11 +155,17 @@ For staging, a service workflow on the `staging` branch:
    deployment document.
 7. Runs the manager-side health check.
 
-For production, publish a versioned release from `main`. The production
-workflow verifies the release tag, finds the already-tested staging image,
-runs the production deployment image scan, promotes the same digest, reads
-the `prod` Infisical environment, invokes the production SSM document, and
-runs the manager-side health check. It does not rebuild the image.
+For production, after staging deployment succeeds, dispatch the service's
+`Cut Release Branch` workflow from `staging` with the semantic version and
+the deployed commit SHA. It verifies a successful staging deployment for
+that SHA and creates `release/x.y.z` at that exact commit. Open a PR from
+that branch to `main`. The production workflow verifies the merged release
+branch, finds the already-tested staging image, runs the production image
+scan, promotes the same digest, reads the `prod` Infisical environment,
+invokes the production SSM document, and runs the manager-side health check.
+It does not rebuild the image. When
+`PRODUCTION_MANUAL_GATE_REQUIRED=true`, the merged PR is held; manually run
+production from `main` with the release branch and SHA to confirm deployment.
 
 The `CI_SKIP_TESTS`, `CI_SKIP_LINT`, and `CI_SKIP_SCAN` variables only affect
 reusable CI. They do not skip staging or production deployment image scans.
@@ -207,8 +219,7 @@ see `GOVERNANCE.md` for the rationale.
 
 ## How to trigger each workflow
 
-**1. Run CI** - open a PR into `staging` or `main` (source branch can be
-anything), or push directly to `staging`:
+**1. Run CI** - open a PR into `staging` from a feature/fix branch:
 ```bash
 git checkout -b my-feature staging
 # ...commit...
@@ -216,28 +227,25 @@ git push origin my-feature
 gh pr create --base staging --title "..." --body "..."
 ```
 
-**2. Deploy to staging** - merge that PR. The merge itself pushes to
-`staging`, which is the trigger - nothing else to do:
+**2. Deploy to staging** - merge the PR after its CI checks pass. The
+merged-PR event reruns CI on the merge result and starts staging deployment:
 ```bash
 gh pr merge --merge
 ```
 
-**3. Deploy to production** - merge `staging` into `main`, then publish a
-release. Publishing is the trigger, not the push to `main` and not the tag
-alone:
+**3. Cut the release branch** - after the staging deployment succeeds,
+dispatch `Cut Release Branch` from `staging`, using the successful staging
+run's SHA and the semantic version (for example `1.2.3`). Then open a PR from
+`release/1.2.3` to `main`:
 ```bash
-git checkout main && git pull
-git merge staging
-git push origin main
-git tag v1.0.0
-git push origin v1.0.0
-gh release create v1.0.0 --target main --title "v1.0.0" --notes "..."
+gh pr create --base main --head release/1.2.3 --title "Release 1.2.3" --body "..."
 ```
 
-A push to any other branch triggers nothing. A push to `main` by itself
-triggers nothing - only a published release does. Release branches and
-mutable `latest` tags are not used. See [`GOVERNANCE.md`](GOVERNANCE.md) for
-the policy behind this and Environment protection guidance.
+Merge the PR using a merge commit so the tested release commit remains in
+`main` history. Its merged-PR event triggers production promotion, unless
+the manual gate is enabled. No `push` trigger or GitHub tag release is used.
+See [`GOVERNANCE.md`](GOVERNANCE.md) for the policy and environment
+protection guidance.
 
 ## Operations
 

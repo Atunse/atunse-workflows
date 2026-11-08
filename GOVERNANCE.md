@@ -17,20 +17,23 @@ before full rollout).
 - Feature branches - short-lived, branch off `staging`, PR back into
   `staging`. Never merge a feature branch directly into `main`.
 - `main` - production source of truth.
-- `staging` - pre-production. A push here (via a merged PR) runs CI, then
-  attempts a staging deploy - see "Independent environment availability"
-  below for what happens when staging compute isn't currently provisioned.
-- Promotion to production: merge `staging` into `main`, then cut a GitHub
-  Release (semver tag, `vX.Y.Z`) from `main`. Publishing that release is what
-  triggers `deploy-production.yml` - there is no direct "push to deploy"
-  path for production, by design (see `deploy-production.yml`'s own
-  ancestor-of-main + semver checks).
-- Release tags are immutable: add a GitHub tag ruleset for `v*.*.*` that
-  blocks tag updates and deletions, limited to authorized release managers
-  (or the release automation itself). This is what actually makes a release
-  tag trustworthy - the production workflow's own ancestor-of-main/semver
-  checks only verify the tag at promotion time, they don't stop someone from
-  force-moving it afterward.
+- `staging` - pre-production. PRs run CI before merge. A merged PR reruns CI
+  on the merge result, then attempts a staging deploy - see "Independent
+  environment availability" below for what happens when staging compute
+  isn't currently provisioned.
+- After a successful staging deployment, cut `release/x.y.z` at the exact
+  deployed commit using the service's `Cut Release Branch` workflow. It
+  verifies that the commit is on `staging` and has a successful
+  deployment job in `deploy-staging.yml`; a green run with a skipped deploy
+  because staging infrastructure is disabled does not qualify.
+- Promote by opening and merging a PR from `release/x.y.z` into `main`.
+  Merge commits are required so the exact staging-tested commit remains in
+  `main` history. CI and production promotion run only for merged release
+  branches targeting `main`; staging-to-main and other branches are rejected.
+- Keep release branches unchanged after they are cut. The production workflow
+  validates the branch format, source commit, CI result, and staging image
+  before deploying the same immutable digest. No GitHub Release or Git tag
+  triggers production.
 
 ## Independent environment availability (2026-10-27)
 
@@ -85,16 +88,15 @@ Required on both branches:
   configure.
 - **Stopgap while on this plan**: a job can't pause mid-run for approval
   without the paid reviewer feature - the only real substitute is requiring
-  a separate, deliberate trigger instead of letting a published release
-  auto-deploy. `deploy-production.yml` reads a `PRODUCTION_MANUAL_GATE_REQUIRED`
-  Environment variable: when `true` and the run was triggered by
-  `release: published`, it logs a notice and refuses to proceed - the owner
-  must re-run the workflow manually via `workflow_dispatch` with the
-  version tag, a genuine logged, deliberate action. Set this `true` now.
-  The day Required Reviewers is actually enforced, flip it to `false` (or
-  remove it) - publishing a release goes back to deploying immediately,
-  with the real reviewer gate now providing the pause instead. No other
-  change needed anywhere.
+  a separate, deliberate trigger instead of deploying automatically.
+  `deploy-production.yml` reads a `PRODUCTION_MANUAL_GATE_REQUIRED`
+  Environment variable: when `true`, a merged release PR is held. The owner
+  must re-run the workflow manually via `workflow_dispatch` from `main` with
+  the merged release branch and commit SHA, a genuine logged, deliberate
+  action. Set this `true` now. The day Required Reviewers is actually
+  enforced, flip it to `false` (or remove it) - merging a release PR goes
+  back to deploying immediately, with the real reviewer gate now providing
+  the pause instead. No other change needed anywhere.
 
 ## Dependency / action updates
 
