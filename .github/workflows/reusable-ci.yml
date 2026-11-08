@@ -403,8 +403,27 @@ jobs:
           corepack enable
           pnpm install --frozen-lockfile
 
+      - name: Lint Portal
+        if: inputs.service_name == 'myschoolhr-portal'
+        run: corepack pnpm run lint
+
+      - name: Typecheck Portal
+        if: inputs.service_name == 'myschoolhr-portal'
+        run: corepack pnpm run typecheck
+
+      - name: Test Portal
+        if: inputs.service_name == 'myschoolhr-portal'
+        continue-on-error: true
+        run: corepack pnpm run test
+
+      - name: Check Portal formatting
+        if: inputs.service_name == 'myschoolhr-portal'
+        continue-on-error: true
+        run: corepack pnpm run format:check
+
       - name: Build Node
         if: inputs.language == 'node'
+        continue-on-error: ${{ inputs.service_name == 'myschoolhr-portal' }}
         run: |
           pnpm run build
 

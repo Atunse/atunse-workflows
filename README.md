@@ -52,6 +52,8 @@ promote untested changes.
 
 The caller supplies `service_name`, `language`, `swarm_service`,
 `infisical_path`, `secret_variable`, `image_variable`, and `healthcheck_url`.
+Python callers may also supply `test_runner` and `test_settings_module`;
+Auth uses `django` with `myschoolhr_auth.settings.local`.
 After CI succeeds, the workflow reads the provider-neutral image name for
 the caller repository from the pinned `myschoolhr-infra` inventory, builds
 and scans the image, publishes it to the selected cloud registry by commit
@@ -59,6 +61,10 @@ tag, resolves the digest, fetches runtime configuration from Infisical using
 GitHub OIDC, and deploys the digest to the staging Swarm service. A
 manager-side health check gates completion. `additional_swarm_services` can
 target a related worker that shares the same image and runtime configuration.
+The caller runs only for a merged pull request into `staging` whose source
+branch is neither `staging` nor `main`. It checks out and tags the pull
+request's `merge_commit_sha`; the deployment's temporary secret and object
+identifiers use that same commit SHA.
 
 ### `deploy-production.yml`
 

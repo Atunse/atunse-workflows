@@ -9,6 +9,14 @@ on:
       language:
         required: true
         type: string
+      test_runner:
+        required: false
+        type: string
+        default: pytest
+      test_settings_module:
+        required: false
+        type: string
+        default: ""
       swarm_service:
         required: true
         type: string
@@ -42,7 +50,7 @@ concurrency:
 
 jobs:
   ci:
-    if: github.ref == 'refs/heads/staging'
+    if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main'
     name: Validate candidate before staging deployment
     permissions:
       contents: read
@@ -51,10 +59,12 @@ jobs:
     with:
       service_name: ${{ inputs.service_name }}
       language: ${{ inputs.language }}
+      test_runner: ${{ inputs.test_runner }}
+      test_settings_module: ${{ inputs.test_settings_module }}
       validate_container: false
 
   check-staging-infra:
-    if: github.ref == 'refs/heads/staging'
+    if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main'
     name: Check whether staging infrastructure is provisioned
     runs-on: ubuntu-latest
     environment: staging
@@ -101,7 +111,7 @@ jobs:
           esac
 
   build-scan-deploy:
-    if: github.ref == 'refs/heads/staging' && needs.check-staging-infra.outputs.decision == 'deploy'
+    if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main' && needs.check-staging-infra.outputs.decision == 'deploy'
     name: Build, scan, and deploy ${{ inputs.service_name }} to staging
     runs-on: ubuntu-latest
     environment: staging
@@ -112,6 +122,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
 
       - name: Check out the private container image inventory
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -397,7 +409,7 @@ jobs:
           # won't run on the target Swarm's CPU architecture.
           platforms: linux/${{ steps.config.outputs.image_arch }}
           push: true
-          tags: ${{ steps.registry.outputs.image_base }}:sha-${{ github.sha }}
+          tags: ${{ steps.registry.outputs.image_base }}:sha-${{ github.event.pull_request.merge_commit_sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           sbom: true
@@ -457,6 +469,7 @@ jobs:
           IMAGE_VARIABLE: ${{ inputs.image_variable }}
           HEALTHCHECK_URL: ${{ inputs.healthcheck_url }}
           ADDITIONAL_SWARM_SERVICES: ${{ inputs.additional_swarm_services }}
+          MERGE_COMMIT_SHA: ${{ github.event.pull_request.merge_commit_sha }}
           IMAGE_REF: ${{ steps.registry.outputs.image_base }}@${{ steps.build.outputs.digest }}
           RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
         run: |
@@ -504,7 +517,11 @@ jobs:
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known-hosts" \
             -o ConnectTimeout=15 "$SWARM_SSH_USER@$SWARM_MANAGER_HOST")
 
-          SECRET_NAME="${SWARM_SERVICE}-staging-${GITHUB_SHA:0:12}-${GITHUB_RUN_ATTEMPT}"
+          [[ "$MERGE_COMMIT_SHA" =~ ^[a-f0-9]{40,64}$ ]] || {
+            echo "::error::The merged pull request does not provide a valid merge commit SHA."
+            exit 1
+          }
+          SECRET_NAME="${SWARM_SERVICE}-staging-${MERGE_COMMIT_SHA:0:12}-${GITHUB_RUN_ATTEMPT}"
           DOCKER_CONFIG_PATH="/tmp/myschoolhr-docker-config-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           [[ "$SECRET_NAME" =~ ^[a-zA-Z0-9_.-]{1,64}$ ]] || {
             echo "::error::Generated Swarm secret name '$SECRET_NAME' exceeds the allowed format."
@@ -668,9 +685,9 @@ jobs:
           SWARM_ENV_FILE: ${{ env.SWARM_STAGING_ENV_FILE }}
           SWARM_DOCKER_NETWORK: ${{ env.SWARM_STAGING_NETWORK }}
           HEALTHCHECK_IMAGE: ${{ env.HEALTHCHECK_IMAGE }}
+          MERGE_COMMIT_SHA: ${{ github.event.pull_request.merge_commit_sha }}
           DEPLOY_ENVIRONMENT: staging
           GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_SHA: ${{ github.sha }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
@@ -703,7 +720,7 @@ jobs:
             echo "::error::Unexpected repository name in deployment context."
             exit 1
           }
-          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40,64}$ ]] || {
+          [[ "$MERGE_COMMIT_SHA" =~ ^[a-f0-9]{40,64}$ ]] || {
             echo "::error::Unexpected commit SHA in deployment context."
             exit 1
           }
@@ -725,7 +742,7 @@ jobs:
           }
 
           workdir="$(mktemp -d "$RUNNER_TEMP/myschoolhr-ssm.XXXXXX")"
-          object_key="deploy/${DEPLOY_ENVIRONMENT}/${GITHUB_REPOSITORY}/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/${GITHUB_SHA}"
+          object_key="deploy/${DEPLOY_ENVIRONMENT}/${GITHUB_REPOSITORY}/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/${MERGE_COMMIT_SHA}"
           object_uploaded=false
           cleanup() {
             status=$?
@@ -745,7 +762,7 @@ jobs:
           trap cleanup EXIT
 
           repository_hash="$(printf '%s' "$GITHUB_REPOSITORY" | sha256sum | cut -c1-8)"
-          secret_name="myschoolhr-${DEPLOY_ENVIRONMENT}-${repository_hash}-${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          secret_name="myschoolhr-${DEPLOY_ENVIRONMENT}-${repository_hash}-${MERGE_COMMIT_SHA:0:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           [[ ${#secret_name} -le 64 ]] || {
             echo "::error::Generated Swarm secret name exceeds the 64-character limit."
             exit 1
