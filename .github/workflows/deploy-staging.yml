@@ -396,8 +396,36 @@ jobs:
               ;;
           esac
 
+      - name: Reuse existing immutable AWS image on retry
+        id: existing_image
+        if: steps.config.outputs.cloud_provider == 'aws'
+        env:
+          AWS_REGION: ${{ env.AWS_REGION }}
+          CANONICAL_IMAGE_NAME: ${{ steps.image_inventory.outputs.image_name }}
+          MERGE_COMMIT_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          set -euo pipefail
+          image_tag="sha-${MERGE_COMMIT_SHA}"
+          image_digest="$(aws ecr list-images \
+            --region "$AWS_REGION" \
+            --repository-name "$CANONICAL_IMAGE_NAME" \
+            --filter tagStatus=TAGGED \
+            --query "imageIds[?imageTag=='${image_tag}'].imageDigest | [0]" \
+            --output text)"
+          if [[ "$image_digest" == "None" ]]; then
+            echo "No published image exists for this commit; building it now."
+            exit 0
+          fi
+          [[ "$image_digest" =~ ^sha256:[a-f0-9]{64}$ ]] || {
+            echo "::error::ECR returned an invalid digest for the existing commit image."
+            exit 1
+          }
+          echo "digest=$image_digest" >> "$GITHUB_OUTPUT"
+          echo "Found the immutable image for this commit; reusing it."
+
       - name: Build and publish immutable staging image
         id: build
+        if: steps.existing_image.outputs.digest == ''
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -419,6 +447,27 @@ jobs:
           sbom: true
           provenance: mode=max
 
+      - name: Select immutable image digest
+        id: image
+        env:
+          EXISTING_IMAGE_DIGEST: ${{ steps.existing_image.outputs.digest }}
+          BUILT_IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$EXISTING_IMAGE_DIGEST" ]]; then
+            image_digest="$EXISTING_IMAGE_DIGEST"
+          elif [[ -n "$BUILT_IMAGE_DIGEST" ]]; then
+            image_digest="$BUILT_IMAGE_DIGEST"
+          else
+            echo "::error::No existing or newly built image digest is available."
+            exit 1
+          fi
+          [[ "$image_digest" =~ ^sha256:[a-f0-9]{64}$ ]] || {
+            echo "::error::Selected image digest is invalid."
+            exit 1
+          }
+          echo "digest=$image_digest" >> "$GITHUB_OUTPUT"
+
       - name: Scan published image
         env:
           # The published image may target ARM64 while the GitHub runner is
@@ -427,7 +476,7 @@ jobs:
         uses: aquasecurity/trivy-action@76071ef0d7ec797419534a183b498b4d6366cf37 # v0.31.0
         with:
           version: v0.76.1
-          image-ref: ${{ steps.registry.outputs.image_base }}@${{ steps.build.outputs.digest }}
+          image-ref: ${{ steps.registry.outputs.image_base }}@${{ steps.image.outputs.digest }}
           format: table
           severity: CRITICAL,HIGH
           ignore-unfixed: true
@@ -474,7 +523,7 @@ jobs:
           HEALTHCHECK_URL: ${{ inputs.healthcheck_url }}
           ADDITIONAL_SWARM_SERVICES: ${{ inputs.additional_swarm_services }}
           MERGE_COMMIT_SHA: ${{ github.event.pull_request.merge_commit_sha }}
-          IMAGE_REF: ${{ steps.registry.outputs.image_base }}@${{ steps.build.outputs.digest }}
+          IMAGE_REF: ${{ steps.registry.outputs.image_base }}@${{ steps.image.outputs.digest }}
           RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
         run: |
           set -euo pipefail
@@ -685,7 +734,7 @@ jobs:
           SECRET_VARIABLE: ${{ inputs.secret_variable }}
           IMAGE_VARIABLE: ${{ inputs.image_variable }}
           HEALTHCHECK_URL: ${{ inputs.healthcheck_url }}
-          IMAGE_REF: ${{ steps.registry.outputs.image_base }}@${{ steps.build.outputs.digest }}
+          IMAGE_REF: ${{ steps.registry.outputs.image_base }}@${{ steps.image.outputs.digest }}
           RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
           SWARM_ENV_FILE: ${{ env.SWARM_STAGING_ENV_FILE }}
           SWARM_DOCKER_NETWORK: ${{ env.SWARM_STAGING_NETWORK }}

@@ -474,6 +474,17 @@ jobs:
           RELEASE_IMAGE_TAG: ${{ steps.release.outputs.image_tag }}
         run: |
           set -euo pipefail
+          if docker buildx imagetools inspect \
+            "${IMAGE_NAME}:${RELEASE_IMAGE_TAG}" \
+            --format '{{json .Manifest}}' > "$RUNNER_TEMP/release-manifest.json"; then
+            RELEASE_DIGEST="$(jq -er '.digest' "$RUNNER_TEMP/release-manifest.json")"
+            if [[ "$RELEASE_DIGEST" != "$IMAGE_DIGEST" ]]; then
+              echo "::error::Release tag ${RELEASE_IMAGE_TAG} already points to a different image digest. Refusing to overwrite it."
+              exit 1
+            fi
+            echo "Release tag already points to the staged image; reusing it."
+            exit 0
+          fi
           docker buildx imagetools create \
             --tag "${IMAGE_NAME}:${RELEASE_IMAGE_TAG}" \
             --metadata-file "$RUNNER_TEMP/promotion-metadata.json" \
@@ -857,11 +868,25 @@ jobs:
               --instance-id "$SWARM_MANAGER_INSTANCE_ID" \
               --query StandardOutputContent --output text
           else
-            if ! aws ssm get-command-invocation --command-id "$command_id" \
+            echo "SSM command ID: $command_id"
+            if ! invocation="$(aws ssm get-command-invocation --command-id "$command_id" \
               --instance-id "$SWARM_MANAGER_INSTANCE_ID" \
-              --query '{Status:Status,Details:StandardErrorContent,Output:StandardOutputContent}' --output json; then
+              --query '{Status:Status,Details:StandardErrorContent,Output:StandardOutputContent}' --output json)"; then
               echo "::error::Could not retrieve the failed SSM command invocation details."
+              exit 1
             fi
-            echo "::error::SSM deployment failed. Review the invocation output above."
+            printf '%s\n' "$invocation"
+            invocation_status="$(jq -er '.Status' <<< "$invocation")"
+            case "$invocation_status" in
+              Pending|InProgress|Delayed|Cancelling)
+                echo "::error::The SSM deployment is still $invocation_status after the wait limit. Do not rerun yet. Check this command ID in AWS Systems Manager Run Command."
+                ;;
+              Failed|TimedOut|Cancelled)
+                echo "::error::The SSM deployment command ended with status $invocation_status. Review the invocation output above."
+                ;;
+              *)
+                echo "::error::The SSM deployment waiter stopped with unexpected status '$invocation_status'. Check this command ID in AWS Systems Manager Run Command."
+                ;;
+            esac
             exit 1
           fi
