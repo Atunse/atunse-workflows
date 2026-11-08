@@ -556,7 +556,7 @@ jobs:
             echo "::error::Invalid Swarm image variable '$IMAGE_VARIABLE'."
             exit 1
           }
-          [[ "$HEALTHCHECK_URL" =~ ^http://myschoolhr-[a-z0-9-]+:[0-9]{1,5}/health$ ]] || {
+          [[ "$HEALTHCHECK_URL" =~ ^http://myschoolhr-[a-z0-9-]+:[0-9]{1,5}(/health|/_gateway/health)$ ]] || {
             echo "::error::Health check URL must name a service on the overlay: http://<service>:<port>/health (no service publishes a port)."
             exit 1
           }
@@ -756,7 +756,7 @@ jobs:
             echo "::error::Invalid Swarm runtime variable name."
             exit 1
           }
-          [[ "$HEALTHCHECK_URL" =~ ^http://myschoolhr-[a-z0-9-]+:[0-9]{1,5}/health$ ]] || {
+          [[ "$HEALTHCHECK_URL" =~ ^http://myschoolhr-[a-z0-9-]+:[0-9]{1,5}(/health|/_gateway/health)$ ]] || {
             echo "::error::Health check URL must name a service on the private overlay."
             exit 1
           }

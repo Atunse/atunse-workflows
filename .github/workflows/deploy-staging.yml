@@ -36,6 +36,10 @@ on:
         required: false
         type: string
         default: ""
+      aws_initial_service_spec:
+        required: false
+        type: string
+        default: ""
     secrets:
       INFRA_REPOSITORY_READ_TOKEN:
         description: Read-only token for the private myschoolhr-infra repository
@@ -497,7 +501,7 @@ jobs:
             echo "::error::Invalid Swarm image variable '$IMAGE_VARIABLE'."
             exit 1
           }
-          [[ "$HEALTHCHECK_URL" =~ ^http://myschoolhr-[a-z0-9-]+:[0-9]{1,5}/health$ ]] || {
+          [[ "$HEALTHCHECK_URL" =~ ^http://myschoolhr-[a-z0-9-]+:[0-9]{1,5}(/health|/_gateway/health)$ ]] || {
             echo "::error::Health check URL must name a service on the overlay: http://<service>:<port>/health (no service publishes a port)."
             exit 1
           }
@@ -677,6 +681,7 @@ jobs:
           SWARM_MANAGER_INSTANCE_ID: ${{ env.SWARM_MANAGER_INSTANCE_ID }}
           SWARM_SERVICE: ${{ inputs.swarm_service }}
           ADDITIONAL_SWARM_SERVICES: ${{ inputs.additional_swarm_services }}
+          AWS_INITIAL_SERVICE_SPEC: ${{ inputs.aws_initial_service_spec }}
           SECRET_VARIABLE: ${{ inputs.secret_variable }}
           IMAGE_VARIABLE: ${{ inputs.image_variable }}
           HEALTHCHECK_URL: ${{ inputs.healthcheck_url }}
@@ -704,7 +709,7 @@ jobs:
             echo "::error::Invalid Swarm runtime variable name."
             exit 1
           }
-          [[ "$HEALTHCHECK_URL" =~ ^http://myschoolhr-[a-z0-9-]+:[0-9]{1,5}/health$ ]] || {
+          [[ "$HEALTHCHECK_URL" =~ ^http://myschoolhr-[a-z0-9-]+:[0-9]{1,5}(/health|/_gateway/health)$ ]] || {
             echo "::error::Health check URL must name a service on the private overlay."
             exit 1
           }
@@ -740,6 +745,10 @@ jobs:
             echo "::error::Infisical did not produce a non-empty runtime configuration file."
             exit 1
           }
+          if [[ -n "$AWS_INITIAL_SERVICE_SPEC" ]] && ! jq -e 'type == "object"' <<< "$AWS_INITIAL_SERVICE_SPEC" >/dev/null; then
+            echo "::error::aws_initial_service_spec must be a valid JSON object."
+            exit 1
+          fi
 
           workdir="$(mktemp -d "$RUNNER_TEMP/myschoolhr-ssm.XXXXXX")"
           object_key="deploy/${DEPLOY_ENVIRONMENT}/${GITHUB_REPOSITORY}/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/${MERGE_COMMIT_SHA}"
@@ -780,8 +789,9 @@ jobs:
             --arg secret_name "$secret_name" \
             --arg service "$SWARM_SERVICE" \
             --arg additional "$ADDITIONAL_SWARM_SERVICES" \
+            --arg initial_service_spec "$AWS_INITIAL_SERVICE_SPEC" \
             --arg environment "$DEPLOY_ENVIRONMENT" \
-            '{swarm_env_file:$swarm_env_file,healthcheck_image:$healthcheck_image,image_ref:$image_ref,secret_variable:$secret_variable,image_variable:$image_variable,healthcheck_url:$healthcheck_url,registry:$registry,region:$region,docker_network:$docker_network,environment:$environment,secret_name:$secret_name,services:([$service]+($additional|split("\n")|map(select(length>0))))}' \
+            '{swarm_env_file:$swarm_env_file,healthcheck_image:$healthcheck_image,image_ref:$image_ref,secret_variable:$secret_variable,image_variable:$image_variable,healthcheck_url:$healthcheck_url,registry:$registry,region:$region,docker_network:$docker_network,environment:$environment,secret_name:$secret_name,initial_service_spec:(if $initial_service_spec == "" then null else ($initial_service_spec|fromjson) end),services:([$service]+($additional|split("\n")|map(select(length>0))))}' \
             > "$workdir/context.json"
           install -m 600 "$RUNTIME_ENV_FILE" "$workdir/runtime.env"
           aws s3 cp "$workdir/context.json" "s3://${AWS_DEPLOYMENT_BUCKET}/${object_key}.context.json" \

@@ -61,6 +61,10 @@ tag, resolves the digest, fetches runtime configuration from Infisical using
 GitHub OIDC, and deploys the digest to the staging Swarm service. A
 manager-side health check gates completion. `additional_swarm_services` can
 target a related worker that shares the same image and runtime configuration.
+For AWS, `aws_initial_service_spec` can define the service settings needed to
+create a missing service on its first deployment as part of the existing
+stack; without it, a missing service fails explicitly. This supports
+deploying one service without bootstrapping the full stack.
 The caller runs only for a merged pull request into `staging` whose source
 branch is neither `staging`, `main`, nor `release/*`. It checks out and tags
 the pull request's `merge_commit_sha`; the deployment's temporary secret and
@@ -99,8 +103,10 @@ create a PR from the new release branch to `main`.
 Each service repository should call the reusable workflows from its own
 `.github/workflows/` directory and pass the service-specific arguments.
 Use an immutable version tag or commit SHA when referencing this shared
-workflow repository. Current service callers reference `@v1`; update and
-validate those pins together when releasing a new shared workflow version.
+workflow repository. Gateway callers currently use `@main` by founder
+decision to follow shared changes automatically; this is mutable, so a change
+to `main` affects the next Gateway run. Other service callers still use
+`@v1`, which must exist and be accessible to each private caller repository.
 
 Configure separate `staging` and `production` GitHub Environments. Configure
 `INFRA_REPOSITORY_READ_TOKEN` as described in `ONBOARDING.md` so deployment
