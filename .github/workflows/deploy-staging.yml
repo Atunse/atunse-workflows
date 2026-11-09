@@ -243,9 +243,11 @@ jobs:
             fi
           done
           if [[ "$CLOUD_PROVIDER" == "aws" ]]; then
-            if ! value="$(printenv HEALTHCHECK_IMAGE)" || [[ -z "$value" ]]; then
-              missing_names+=(HEALTHCHECK_IMAGE)
-            fi
+            for name in HEALTHCHECK_IMAGE STAGING_DEPLOYMENT_TIMEOUT_SECONDS; do
+              if ! value="$(printenv "$name")" || [[ -z "$value" ]]; then
+                missing_names+=("$name")
+              fi
+            done
           fi
           if ((${#missing_names[@]})); then
             echo "::error::Required staging environment secrets/variables not configured: ${missing_names[*]}"
@@ -275,6 +277,10 @@ jobs:
               }
               [[ "$HEALTHCHECK_IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9./:_-]*@sha256:[a-f0-9]{64}$ ]] || {
                 echo "::error::HEALTHCHECK_IMAGE in Infisical staging must be an image reference pinned by sha256 digest."
+                exit 1
+              }
+              [[ "$STAGING_DEPLOYMENT_TIMEOUT_SECONDS" =~ ^[1-9][0-9]{0,3}$ ]] || {
+                echo "::error::STAGING_DEPLOYMENT_TIMEOUT_SECONDS in Infisical staging must be a positive integer of no more than four digits."
                 exit 1
               }
               ;;
@@ -797,6 +803,7 @@ jobs:
           SWARM_ENV_FILE: ${{ env.SWARM_STAGING_ENV_FILE }}
           SWARM_DOCKER_NETWORK: ${{ env.SWARM_STAGING_NETWORK }}
           HEALTHCHECK_IMAGE: ${{ env.HEALTHCHECK_IMAGE }}
+          STAGING_DEPLOYMENT_TIMEOUT_SECONDS: ${{ env.STAGING_DEPLOYMENT_TIMEOUT_SECONDS }}
           MERGE_COMMIT_SHA: ${{ github.event.pull_request.merge_commit_sha }}
           DEPLOY_ENVIRONMENT: staging
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -886,6 +893,7 @@ jobs:
           jq -n \
             --arg swarm_env_file "$SWARM_ENV_FILE" \
             --arg healthcheck_image "$HEALTHCHECK_IMAGE" \
+            --arg deployment_timeout_seconds "$STAGING_DEPLOYMENT_TIMEOUT_SECONDS" \
             --arg image_ref "$IMAGE_REF" \
             --arg secret_variable "$SECRET_VARIABLE" \
             --arg image_variable "$IMAGE_VARIABLE" \
@@ -898,7 +906,7 @@ jobs:
             --arg additional "$ADDITIONAL_SWARM_SERVICES" \
             --arg initial_service_spec "$AWS_INITIAL_SERVICE_SPEC" \
             --arg environment "$DEPLOY_ENVIRONMENT" \
-            '{swarm_env_file:$swarm_env_file,healthcheck_image:$healthcheck_image,image_ref:$image_ref,secret_variable:$secret_variable,image_variable:$image_variable,healthcheck_url:$healthcheck_url,registry:$registry,region:$region,docker_network:$docker_network,environment:$environment,secret_name:$secret_name,initial_service_spec:(if $initial_service_spec == "" then null else ($initial_service_spec|fromjson) end),services:([$service]+($additional|split("\n")|map(select(length>0))))}' \
+            '{swarm_env_file:$swarm_env_file,healthcheck_image:$healthcheck_image,deployment_timeout_seconds:($deployment_timeout_seconds|tonumber),image_ref:$image_ref,secret_variable:$secret_variable,image_variable:$image_variable,healthcheck_url:$healthcheck_url,registry:$registry,region:$region,docker_network:$docker_network,environment:$environment,secret_name:$secret_name,initial_service_spec:(if $initial_service_spec == "" then null else ($initial_service_spec|fromjson) end),services:([$service]+($additional|split("\n")|map(select(length>0))))}' \
             > "$workdir/context.json"
           install -m 600 "$RUNTIME_ENV_FILE" "$workdir/runtime.env"
           aws s3 cp "$workdir/context.json" "s3://${AWS_DEPLOYMENT_BUCKET}/${object_key}.context.json" \
@@ -916,17 +924,55 @@ jobs:
             echo "::error::AWS Systems Manager returned an invalid command ID."
             exit 1
           }
-          if aws ssm wait command-executed --command-id "$command_id" \
-            --instance-id "$SWARM_MANAGER_INSTANCE_ID"; then
-            aws ssm get-command-invocation --command-id "$command_id" \
+          ssm_poll_interval_seconds=5
+          poll_deadline=$(( $(date +%s) + STAGING_DEPLOYMENT_TIMEOUT_SECONDS + ssm_poll_interval_seconds ))
+          while true; do
+            if invocation="$(aws ssm get-command-invocation --command-id "$command_id" \
               --instance-id "$SWARM_MANAGER_INSTANCE_ID" \
-              --query StandardOutputContent --output text
-          else
-            if ! aws ssm get-command-invocation --command-id "$command_id" \
-              --instance-id "$SWARM_MANAGER_INSTANCE_ID" \
-              --query '{Status:Status,Details:StandardErrorContent,Output:StandardOutputContent}' --output json; then
-              echo "::error::Could not retrieve the failed SSM command invocation details."
+              --query '{Status:Status,Details:StandardErrorContent,Output:StandardOutputContent}' --output json \
+              2>"$workdir/ssm-invocation-error")"; then
+              invocation_status="$(jq -er '.Status | strings' <<< "$invocation")"
+              case "$invocation_status" in
+                Success)
+                  jq -r '.Output // ""' <<< "$invocation"
+                  break
+                  ;;
+                Failed|Cancelled|TimedOut|Cancelling)
+                  printf '%s\n' "$invocation"
+                  echo "::error::SSM deployment command $command_id completed with status '$invocation_status'."
+                  exit 1
+                  ;;
+                Pending|InProgress|Delayed)
+                  ;;
+                *)
+                  printf '%s\n' "$invocation"
+                  echo "::error::SSM returned an unsupported deployment status '$invocation_status'."
+                  exit 1
+                  ;;
+              esac
+            else
+              invocation_error="$(<"$workdir/ssm-invocation-error")"
+              if [[ "$invocation_error" == *InvocationDoesNotExist* ]]; then
+                echo "::notice::SSM has not published invocation details for command $command_id yet; retrying."
+              else
+                printf '%s\n' "$invocation_error" >&2
+                echo "::error::Could not retrieve SSM deployment command $command_id."
+                exit 1
+              fi
             fi
-            echo "::error::SSM deployment failed. Review the invocation output above."
-            exit 1
-          fi
+
+            remaining=$(( poll_deadline - $(date +%s) ))
+            if (( remaining <= 0 )); then
+              echo "::error::SSM deployment command $command_id did not finish within ${STAGING_DEPLOYMENT_TIMEOUT_SECONDS} seconds. Current invocation details:"
+              if [[ -n "${invocation:-}" ]]; then
+                printf '%s\n' "$invocation"
+              fi
+              exit 1
+            fi
+            if [[ -n "${invocation_status:-}" ]]; then
+              echo "::notice::SSM deployment command $command_id is still '$invocation_status'."
+            fi
+            sleep_seconds=$ssm_poll_interval_seconds
+            (( remaining < sleep_seconds )) && sleep_seconds="$remaining"
+            sleep "$sleep_seconds"
+          done
