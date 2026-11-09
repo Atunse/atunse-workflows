@@ -123,6 +123,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    env:
+      TRIVY_VERSION: 0.76.1
     steps:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -468,10 +470,60 @@ jobs:
           }
           echo "digest=$image_digest" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Trivy
-        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
-        with:
-          version: v0.76.1
+      - name: Install Trivy from the verified release archive
+        env:
+          TRIVY_VERSION: ${{ env.TRIVY_VERSION }}
+        run: |
+          set -Eeuo pipefail
+          case "$(uname -s):$(uname -m)" in
+            Linux:x86_64) archive_arch="64bit" ;;
+            Linux:aarch64) archive_arch="ARM64" ;;
+            *)
+              echo "::error::Unsupported runner platform for the pinned Trivy release: $(uname -s)/$(uname -m)."
+              exit 1
+              ;;
+          esac
+
+          archive_name="trivy_${TRIVY_VERSION}_Linux-${archive_arch}.tar.gz"
+          release_url="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
+          workdir="$(mktemp -d)"
+          cleanup() {
+            status=$?
+            trap - EXIT
+            if ! rm -rf -- "$workdir"; then
+              echo "::error::Could not remove the temporary Trivy installer directory."
+              status=1
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          curl --fail --show-error --location --retry 3 --retry-all-errors \
+            --connect-timeout 20 --max-time 180 \
+            --output "$workdir/$archive_name" "$release_url/$archive_name"
+          curl --fail --show-error --location --retry 3 --retry-all-errors \
+            --connect-timeout 20 --max-time 60 \
+            --output "$workdir/checksums.txt" "$release_url/trivy_${TRIVY_VERSION}_checksums.txt"
+
+          mapfile -t checksums < <(awk -v asset="$archive_name" '$2 == asset || $2 == "*" asset { print $1 }' "$workdir/checksums.txt")
+          (( ${#checksums[@]} == 1 )) || {
+            echo "::error::Could not find exactly one checksum for $archive_name in the official Trivy release manifest."
+            exit 1
+          }
+          [[ "${checksums[0]}" =~ ^[a-f0-9]{64}$ ]] || {
+            echo "::error::The official Trivy release manifest contains an invalid checksum for $archive_name."
+            exit 1
+          }
+          printf '%s  %s\n' "${checksums[0]}" "$workdir/$archive_name" | sha256sum --check --status || {
+            echo "::error::The downloaded Trivy archive failed checksum verification."
+            exit 1
+          }
+
+          tar -xzf "$workdir/$archive_name" -C "$workdir" trivy
+          install_dir="$RUNNER_TEMP/trivy-bin"
+          install -d "$install_dir"
+          install -m 0755 "$workdir/trivy" "$install_dir/trivy"
+          echo "$install_dir" >> "$GITHUB_PATH"
+          "$install_dir/trivy" --version
 
       - name: Scan published image
         env:
@@ -480,7 +532,7 @@ jobs:
           TRIVY_PLATFORM: linux/${{ steps.config.outputs.image_arch }}
         uses: aquasecurity/trivy-action@76071ef0d7ec797419534a183b498b4d6366cf37 # v0.31.0
         with:
-          version: v0.76.1
+          version: v${{ env.TRIVY_VERSION }}
           skip-setup-trivy: true
           image-ref: ${{ steps.registry.outputs.image_base }}@${{ steps.image.outputs.digest }}
           format: table
