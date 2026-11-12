@@ -61,10 +61,14 @@ tag, resolves the digest, fetches runtime configuration from Infisical using
 GitHub OIDC, and deploys the digest to the staging Swarm service. A
 manager-side health check gates completion. `additional_swarm_services` can
 target a related worker that shares the same image and runtime configuration.
-For AWS, `aws_initial_service_spec` can define the service settings needed to
-create a missing service on its first deployment as part of the existing
-stack; without it, a missing service fails explicitly. This supports
-deploying one service without bootstrapping the full stack.
+For AWS Staging, `aws_initial_service_resources` supplies the per-service
+CPU and memory limits used only when its Swarm service is missing.
+`aws_initial_service_extra_environment` optionally adds service-specific
+container settings, such as the Gateway's config path. The reusable workflow
+generates the rest of the initial Swarm spec, including the service alias,
+Staging placement, runtime-secret mount, restart/update policies, and
+logging. Without resource settings, a missing service fails explicitly.
+This supports deploying one service without bootstrapping the full stack.
 The caller runs only for a merged pull request into `staging` whose source
 branch is neither `staging`, `main`, nor `release/*`. It checks out and tags
 the pull request's `merge_commit_sha`; the deployment's temporary secret and

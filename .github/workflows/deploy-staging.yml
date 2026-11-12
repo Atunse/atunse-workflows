@@ -36,10 +36,14 @@ on:
         required: false
         type: string
         default: ""
-      aws_initial_service_spec:
+      aws_initial_service_resources:
         required: false
         type: string
         default: ""
+      aws_initial_service_extra_environment:
+        required: false
+        type: string
+        default: "{}"
     secrets:
       INFRA_REPOSITORY_READ_TOKEN:
         description: Read-only token for the private myschoolhr-infra repository
@@ -860,7 +864,8 @@ jobs:
           SWARM_MANAGER_INSTANCE_ID: ${{ env.SWARM_MANAGER_INSTANCE_ID }}
           SWARM_SERVICE: ${{ inputs.swarm_service }}
           ADDITIONAL_SWARM_SERVICES: ${{ inputs.additional_swarm_services }}
-          AWS_INITIAL_SERVICE_SPEC: ${{ inputs.aws_initial_service_spec }}
+          AWS_INITIAL_SERVICE_RESOURCES: ${{ inputs.aws_initial_service_resources }}
+          AWS_INITIAL_SERVICE_EXTRA_ENVIRONMENT: ${{ inputs.aws_initial_service_extra_environment }}
           SECRET_VARIABLE: ${{ inputs.secret_variable }}
           IMAGE_VARIABLE: ${{ inputs.image_variable }}
           HEALTHCHECK_URL: ${{ inputs.healthcheck_url }}
@@ -925,8 +930,56 @@ jobs:
             echo "::error::Infisical did not produce a non-empty runtime configuration file."
             exit 1
           }
-          if [[ -n "$AWS_INITIAL_SERVICE_SPEC" ]] && ! jq -e 'type == "object"' <<< "$AWS_INITIAL_SERVICE_SPEC" >/dev/null; then
-            echo "::error::aws_initial_service_spec must be a valid JSON object."
+          aws_initial_service_spec=""
+          if [[ -n "$AWS_INITIAL_SERVICE_RESOURCES" ]]; then
+            [[ "$SWARM_SERVICE" == myschoolhr-staging_* ]] || {
+              echo "::error::Initial Staging service names must use the myschoolhr-staging_ stack prefix."
+              exit 1
+            }
+            if ! jq -e '
+              type == "object" and
+              keys == ["limit_cpus","limit_memory","reservation_cpus","reservation_memory"] and
+              (.limit_cpus | type == "string" and test("^[0-9]+([.][0-9]+)?$")) and
+              (.reservation_cpus | type == "string" and test("^[0-9]+([.][0-9]+)?$")) and
+              (.limit_memory | type == "string" and test("^[0-9]+[KMG]$")) and
+              (.reservation_memory | type == "string" and test("^[0-9]+[KMG]$"))
+            ' <<< "$AWS_INITIAL_SERVICE_RESOURCES" >/dev/null; then
+              echo "::error::aws_initial_service_resources must be a JSON object with valid CPU and memory limits and reservations."
+              exit 1
+            fi
+            if ! jq -e '
+              type == "object" and
+              all(to_entries[]; (.key | test("^[A-Z][A-Z0-9_]*$")) and
+                .key != "MYSCHOOLHR_RUNTIME_ENV_FILE" and
+                (.value | type == "string" and (test("[\r\n]") | not)))
+            ' <<< "$AWS_INITIAL_SERVICE_EXTRA_ENVIRONMENT" >/dev/null; then
+              echo "::error::aws_initial_service_extra_environment must be a JSON object of valid environment variables and cannot replace MYSCHOOLHR_RUNTIME_ENV_FILE."
+              exit 1
+            fi
+            initial_service_alias="${SWARM_SERVICE#myschoolhr-staging_}"
+            [[ "$initial_service_alias" =~ ^[A-Za-z0-9_.-]+$ ]] || {
+              echo "::error::Could not derive a valid network alias from the Staging Swarm service name."
+              exit 1
+            }
+            aws_initial_service_spec="$(jq -cn \
+              --arg alias "$initial_service_alias" \
+              --arg resources "$AWS_INITIAL_SERVICE_RESOURCES" \
+              --arg extra_environment "$AWS_INITIAL_SERVICE_EXTRA_ENVIRONMENT" \
+              '($resources | fromjson) as $resource_limits |
+               ($extra_environment | fromjson) as $extra_env |
+               {
+                 environment: ({MYSCHOOLHR_RUNTIME_ENV_FILE: "/run/secrets/runtime_env"} + $extra_env),
+                 network_aliases: [$alias],
+                 placement_constraints: ["node.labels.env == staging"],
+                 replicas: 1,
+                 resources: $resource_limits,
+                 restart: {condition: "on-failure", delay: "5s", max_attempts: 3, window: "120s"},
+                 update: {parallelism: 1, delay: "10s", failure_action: "rollback", monitor: "30s", order: "start-first"},
+                 rollback: {parallelism: 1, delay: "5s"},
+                 logging: {driver: "json-file", options: {"max-size": "10m", "max-file": "3"}}
+               }')"
+          elif [[ "$AWS_INITIAL_SERVICE_EXTRA_ENVIRONMENT" != "{}" ]]; then
+            echo "::error::aws_initial_service_extra_environment requires aws_initial_service_resources."
             exit 1
           fi
 
@@ -970,7 +1023,7 @@ jobs:
             --arg secret_name "$secret_name" \
             --arg service "$SWARM_SERVICE" \
             --arg additional "$ADDITIONAL_SWARM_SERVICES" \
-            --arg initial_service_spec "$AWS_INITIAL_SERVICE_SPEC" \
+            --arg initial_service_spec "$aws_initial_service_spec" \
             --arg environment "$DEPLOY_ENVIRONMENT" \
             '{swarm_env_file:$swarm_env_file,healthcheck_image:$healthcheck_image,deployment_timeout_seconds:($deployment_timeout_seconds|tonumber),image_ref:$image_ref,secret_variable:$secret_variable,image_variable:$image_variable,healthcheck_url:$healthcheck_url,registry:$registry,region:$region,docker_network:$docker_network,environment:$environment,secret_name:$secret_name,initial_service_spec:(if $initial_service_spec == "" then null else ($initial_service_spec|fromjson) end),services:([$service]+($additional|split("\n")|map(select(length>0))))}' \
             > "$workdir/context.json"
