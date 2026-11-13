@@ -60,7 +60,7 @@ jobs:
               exit 1
             }
             DEPLOYMENT_JOB_SUCCEEDED="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" \
-              --jq 'any(.jobs[]; (.name | startswith("Build, scan, and deploy ")) and .conclusion == "success")')"
+              --jq 'any(.jobs[]; (.name | test("Deploy .+ to staging")) and .conclusion == "success")')"
             if [[ "$DEPLOYMENT_JOB_SUCCEEDED" == "true" ]]; then
               DEPLOYMENT_SUCCEEDED=true
               break

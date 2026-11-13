@@ -123,7 +123,7 @@ jobs:
             echo "decision=proceed" >> "$GITHUB_OUTPUT"
           fi
 
-  promote-and-deploy:
+  promote-and-scan:
     if: >-
       ((github.event_name == 'pull_request' &&
         github.event.pull_request.merged == true &&
@@ -133,13 +133,16 @@ jobs:
         github.ref == 'refs/heads/main')) &&
       needs.check-production-infra.outputs.infra_decision == 'deploy' &&
       needs.check-production-infra.outputs.gate_decision == 'proceed'
-    name: Promote and deploy ${{ inputs.service_name }} to production
+    name: Promote and scan ${{ inputs.service_name }} for production
     runs-on: ubuntu-latest
     environment: production
     needs: check-production-infra
     permissions:
       contents: read
       id-token: write
+    outputs:
+      image_ref: ${{ steps.image.outputs.name }}@${{ steps.image.outputs.digest }}
+      release_commit: ${{ steps.release.outputs.commit }}
     steps:
       - name: Check out release branch candidate
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -476,6 +479,7 @@ jobs:
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           exit-code: "1"
+          cache: true
 
       - name: Add release image alias without rebuilding
         env:
@@ -504,6 +508,180 @@ jobs:
             echo "::error::Release image alias resolved to $RELEASE_DIGEST, not staged digest $IMAGE_DIGEST."
             exit 1
           fi
+
+  deploy:
+    if: >-
+      ((github.event_name == 'pull_request' &&
+        github.event.pull_request.merged == true &&
+        github.base_ref == 'main' &&
+        startsWith(github.head_ref, 'release/')) ||
+       (github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/main')) &&
+      needs.check-production-infra.outputs.infra_decision == 'deploy' &&
+      needs.check-production-infra.outputs.gate_decision == 'proceed'
+    name: Deploy ${{ inputs.service_name }} to production
+    runs-on: ubuntu-latest
+    environment: production
+    needs: [check-production-infra, promote-and-scan]
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # Shared deploy/Swarm values are maintained directly in Infisical.
+      # The action exports them as masked runtime environment variables;
+      # they are not added to GitHub's vars or secrets settings.
+      # This job re-fetches them because environment variables exported via
+      # $GITHUB_ENV do not carry over between jobs.
+      - name: Fetch shared deploy/swarm configuration from Infisical
+        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          domain: ${{ vars.INFISICAL_DOMAIN }}
+          env-slug: prod
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          secret-path: /shared/infra
+          recursive: true
+          export-type: env
+
+      - name: Validate deployment configuration
+        env:
+          INFISICAL_IDENTITY_ID: ${{ vars.INFISICAL_IDENTITY_ID }}
+          INFISICAL_OIDC_AUDIENCE: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          INFISICAL_PROJECT_SLUG: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          INFISICAL_DOMAIN: ${{ vars.INFISICAL_DOMAIN }}
+        run: |
+          set -Eeuo pipefail
+          CLOUD_PROVIDER="${CLOUD_PROVIDER:-}"
+          [[ "$CLOUD_PROVIDER" == "oci" || "$CLOUD_PROVIDER" == "gcp" || "$CLOUD_PROVIDER" == "aws" ]] || {
+            echo "::error::CLOUD_PROVIDER must be explicitly set to 'oci', 'gcp', or 'aws' in Infisical; got '$CLOUD_PROVIDER'."
+            exit 1
+          }
+          case "$CLOUD_PROVIDER" in
+            oci) registry_names=(OCI_REGISTRY OCI_NAMESPACE OCI_PUSH_USERNAME OCI_PUSH_AUTH_TOKEN OCI_PULL_USERNAME OCI_PULL_AUTH_TOKEN) ;;
+            gcp) registry_names=(GCP_REGISTRY GCP_PROJECT GCP_REPOSITORY GCP_WORKLOAD_IDENTITY_PROVIDER GCP_PUSH_SERVICE_ACCOUNT GCP_PULL_SERVICE_ACCOUNT) ;;
+            aws) registry_names=(AWS_REGION AWS_REGISTRY AWS_PUSH_ROLE_ARN AWS_DEPLOY_ROLE_ARN AWS_DEPLOYMENT_BUCKET AWS_DEPLOY_DOCUMENT_NAME SWARM_MANAGER_INSTANCE_ID) ;;
+          esac
+          if [[ "$CLOUD_PROVIDER" == "aws" ]]; then
+            for role_name in AWS_PUSH_ROLE_ARN AWS_DEPLOY_ROLE_ARN; do
+              if role_arn="$(printenv "$role_name")"; then
+                if [[ -n "$role_arn" && ! "$role_arn" =~ ^arn:aws(-[a-z0-9-]+)?:iam::[0-9]{12}:role/.+ ]]; then
+                  echo "::error::$role_name must be a full IAM role ARN (arn:aws:iam::<12-digit-account-id>:role/<role-name>), not a role name. Copy the corresponding Terraform output into Infisical."
+                  exit 1
+                fi
+              fi
+            done
+          fi
+          missing_names=()
+          for name in "${registry_names[@]}" \
+            INFISICAL_IDENTITY_ID \
+            INFISICAL_OIDC_AUDIENCE \
+            INFISICAL_PROJECT_SLUG INFISICAL_DOMAIN; do
+            if value="$(printenv "$name")" && [[ -n "$value" ]]; then
+              :
+            else
+              missing_names+=("$name")
+            fi
+          done
+          if [[ "$CLOUD_PROVIDER" != "aws" ]]; then
+            for name in SWARM_MANAGER_HOST SWARM_SSH_USER SWARM_SSH_PRIVATE_KEY SWARM_SSH_KNOWN_HOSTS; do
+              if value="$(printenv "$name")" && [[ -n "$value" ]]; then
+                :
+              else
+                missing_names+=("$name")
+              fi
+            done
+          fi
+          for name in SWARM_PROD_ENV_FILE SWARM_PROD_NETWORK; do
+            if value="$(printenv "$name")" && [[ -n "$value" ]]; then
+              :
+            else
+              missing_names+=("$name")
+            fi
+          done
+          if [[ "$CLOUD_PROVIDER" == "aws" ]]; then
+            if ! value="$(printenv HEALTHCHECK_IMAGE)" || [[ -z "$value" ]]; then
+              missing_names+=(HEALTHCHECK_IMAGE)
+            fi
+          fi
+          if ((${#missing_names[@]})); then
+            echo "::error::Required production environment secrets/variables not configured: ${missing_names[*]}"
+            exit 1
+          fi
+          case "$CLOUD_PROVIDER" in
+            aws)
+              [[ "$AWS_REGION" =~ ^[a-z]{2}(-gov)?-[a-z]+-[0-9]+$ ]] || {
+                echo "::error::AWS_REGION must be a valid AWS region name."
+                exit 1
+              }
+              [[ "$AWS_REGISTRY" =~ ^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+-[0-9]+\.amazonaws\.com$ ]] || {
+                echo "::error::AWS_REGISTRY must be the ECR registry hostname output by Terraform."
+                exit 1
+              }
+              [[ "$SWARM_MANAGER_INSTANCE_ID" =~ ^i-[0-9a-f]+$ ]] || {
+                echo "::error::SWARM_MANAGER_INSTANCE_ID must be an EC2 instance ID from Terraform."
+                exit 1
+              }
+              [[ "$AWS_DEPLOYMENT_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] || {
+                echo "::error::AWS_DEPLOYMENT_BUCKET must be the S3 bucket name output by Terraform."
+                exit 1
+              }
+              [[ "$AWS_DEPLOY_DOCUMENT_NAME" =~ ^[A-Za-z0-9_.-]{1,128}$ ]] || {
+                echo "::error::AWS_DEPLOY_DOCUMENT_NAME must be the restricted SSM document name output by Terraform."
+                exit 1
+              }
+              [[ "$HEALTHCHECK_IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9./:_-]*@sha256:[a-f0-9]{64}$ ]] || {
+                echo "::error::HEALTHCHECK_IMAGE in Infisical production must be an image reference pinned by sha256 digest."
+                exit 1
+              }
+              ;;
+            gcp)
+              [[ "$GCP_REGISTRY" =~ ^[a-z0-9-]+-docker\.pkg\.dev$ ]] || {
+                echo "::error::GCP_REGISTRY must be an Artifact Registry hostname such as us-central1-docker.pkg.dev."
+                exit 1
+              }
+              [[ "$GCP_PROJECT" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || {
+                echo "::error::GCP_PROJECT must be a valid Google Cloud project ID."
+                exit 1
+              }
+              [[ "$GCP_REPOSITORY" =~ ^[a-z][a-z0-9-]{0,62}$ ]] || {
+                echo "::error::GCP_REPOSITORY must be a valid Artifact Registry repository ID."
+                exit 1
+              }
+              [[ "$GCP_WORKLOAD_IDENTITY_PROVIDER" =~ ^projects/[0-9]+/locations/[a-z0-9-]+/workloadIdentityPools/[a-z0-9-]+/providers/[a-z0-9-]+$ ]] || {
+                echo "::error::GCP_WORKLOAD_IDENTITY_PROVIDER must be the full Workload Identity Provider resource name from Terraform."
+                exit 1
+              }
+              for service_account_name in GCP_PUSH_SERVICE_ACCOUNT GCP_PULL_SERVICE_ACCOUNT; do
+                service_account_email="$(printenv "$service_account_name")"
+                [[ "$service_account_email" =~ ^[^@[:space:]]+@[^@[:space:]]+\.iam\.gserviceaccount\.com$ ]] || {
+                  echo "::error::$service_account_name must be a full Google service account email ending in .iam.gserviceaccount.com."
+                  exit 1
+                }
+              done
+              ;;
+            oci)
+              [[ "$OCI_REGISTRY" =~ ^[A-Za-z0-9.-]+$ ]] || {
+                echo "::error::OCI_REGISTRY must be an OCIR registry hostname."
+                exit 1
+              }
+              [[ "$OCI_NAMESPACE" =~ ^[A-Za-z0-9._-]+$ ]] || {
+                echo "::error::OCI_NAMESPACE contains unsupported characters."
+                exit 1
+              }
+              OCI_USERNAME_PATTERN='^[A-Za-z0-9._/@+-]+$'
+              for username_name in OCI_PUSH_USERNAME OCI_PULL_USERNAME; do
+                username="$(printenv "$username_name")"
+                [[ "$username" =~ $OCI_USERNAME_PATTERN ]] || {
+                  echo "::error::$username_name contains unsupported characters."
+                  exit 1
+                }
+              done
+              ;;
+          esac
+          echo "cloud_provider=$CLOUD_PROVIDER" >> "$GITHUB_OUTPUT"
+        id: config
 
       # Service runtime values remain in Infisical and are written to a
       # temporary file for deployment; they are never copied into GitHub
@@ -724,10 +902,10 @@ jobs:
           IMAGE_VARIABLE: ${{ inputs.image_variable }}
           HEALTHCHECK_URL: ${{ inputs.healthcheck_url }}
           ADDITIONAL_SWARM_SERVICES: ${{ inputs.additional_swarm_services }}
-          IMAGE_REF: ${{ steps.image.outputs.name }}@${{ steps.image.outputs.digest }}
+          IMAGE_REF: ${{ needs.promote-and-scan.outputs.image_ref }}
           RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
           SERVICE_NAME: ${{ inputs.service_name }}
-          RELEASE_COMMIT: ${{ steps.release.outputs.commit }}
+          RELEASE_COMMIT: ${{ needs.promote-and-scan.outputs.release_commit }}
         run: |
           set -euo pipefail
           SSH=()
@@ -929,7 +1107,7 @@ jobs:
           SECRET_VARIABLE: ${{ inputs.secret_variable }}
           IMAGE_VARIABLE: ${{ inputs.image_variable }}
           HEALTHCHECK_URL: ${{ inputs.healthcheck_url }}
-          IMAGE_REF: ${{ steps.image.outputs.name }}@${{ steps.image.outputs.digest }}
+          IMAGE_REF: ${{ needs.promote-and-scan.outputs.image_ref }}
           RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
           SWARM_ENV_FILE: ${{ env.SWARM_PROD_ENV_FILE }}
           SWARM_DOCKER_NETWORK: ${{ env.SWARM_PROD_NETWORK }}
