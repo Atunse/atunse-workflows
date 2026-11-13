@@ -584,7 +584,7 @@ jobs:
           from pathlib import Path
 
           path = Path(sys.argv[1])
-          allowed = {"GATEWAY_RABBITMQ_URL", "INTERNAL_SERVICE_SECRET"}
+          allowed = {"GATEWAY_RABBITMQ_URL", "INTERNAL_SERVICE_SECRET", "GATEWAY_CONFIG_FILE"}
 
           try:
               content = path.read_text(encoding="utf-8")
