@@ -592,15 +592,34 @@ jobs:
           file-output-path: /myschoolhr-runtime-shared.env
 
       - name: Merge service and shared runtime environments
+        env:
+          RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
         run: |
-          if [[ -f /myschoolhr-runtime-service.env ]]; then
-            cp /myschoolhr-runtime-service.env /myschoolhr-runtime.env
+          set -Eeuo pipefail
+          # Infisical writes beneath GITHUB_WORKSPACE
+          service_file="${GITHUB_WORKSPACE}/myschoolhr-runtime-service.env"
+          shared_file="${GITHUB_WORKSPACE}/myschoolhr-runtime-shared.env"
+
+          # Start with empty file
+          : > "$RUNTIME_ENV_FILE"
+
+          # Append service secrets if present
+          if [[ -f "$service_file" ]]; then
+            cat "$service_file" >> "$RUNTIME_ENV_FILE"
+            rm "$service_file"
           fi
-          if [[ -f /myschoolhr-runtime-shared.env ]]; then
-            cat /myschoolhr-runtime-shared.env >> /myschoolhr-runtime.env
-            rm /myschoolhr-runtime-shared.env
+
+          # Append shared secrets if present
+          if [[ -f "$shared_file" ]]; then
+            cat "$shared_file" >> "$RUNTIME_ENV_FILE"
+            rm "$shared_file"
           fi
-          rm -f /myschoolhr-runtime-service.env
+
+          # Ensure file exists and is readable
+          test -f "$RUNTIME_ENV_FILE" || {
+            echo "::error::Runtime environment file was not created."
+            exit 1
+          }
 
       - name: Validate deployed runtime configuration
         env:
