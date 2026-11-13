@@ -141,7 +141,12 @@ jobs:
       contents: read
       id-token: write
     outputs:
-      image_ref: ${{ steps.image.outputs.name }}@${{ steps.image.outputs.digest }}
+      # Only unmasked values may cross a job boundary: Infisical marks every
+      # /shared/infra export as a secret, and GitHub blanks any job output
+      # containing a masked substring. The registry path is rebuilt inside
+      # the deploy job instead (see "Resolve deployed image reference").
+      image_name: ${{ steps.image_inventory.outputs.image_name }}
+      image_digest: ${{ steps.image.outputs.digest }}
       release_commit: ${{ steps.release.outputs.commit }}
     steps:
       - name: Check out release branch candidate
@@ -683,6 +688,25 @@ jobs:
           echo "cloud_provider=$CLOUD_PROVIDER" >> "$GITHUB_OUTPUT"
         id: config
 
+      - name: Resolve deployed image reference
+        id: image_ref
+        env:
+          CLOUD_PROVIDER: ${{ steps.config.outputs.cloud_provider }}
+          CANONICAL_IMAGE_NAME: ${{ needs.promote-and-scan.outputs.image_name }}
+          IMAGE_DIGEST: ${{ needs.promote-and-scan.outputs.image_digest }}
+        run: |
+          set -euo pipefail
+          case "$CLOUD_PROVIDER" in
+            oci) IMAGE_REF="${OCI_REGISTRY}/${OCI_NAMESPACE}/${CANONICAL_IMAGE_NAME}@${IMAGE_DIGEST}" ;;
+            gcp) IMAGE_REF="${GCP_REGISTRY}/${GCP_PROJECT}/${GCP_REPOSITORY}/${CANONICAL_IMAGE_NAME}@${IMAGE_DIGEST}" ;;
+            aws) IMAGE_REF="${AWS_REGISTRY}/${CANONICAL_IMAGE_NAME}@${IMAGE_DIGEST}" ;;
+          esac
+          [[ "$IMAGE_REF" =~ @sha256:[a-f0-9]{64}$ ]] || {
+            echo "::error::Resolved production image reference is not an immutable digest."
+            exit 1
+          }
+          echo "image_ref=$IMAGE_REF" >> "$GITHUB_OUTPUT"
+
       # Service runtime values remain in Infisical and are written to a
       # temporary file for deployment; they are never copied into GitHub
       # vars or secrets settings.
@@ -902,7 +926,7 @@ jobs:
           IMAGE_VARIABLE: ${{ inputs.image_variable }}
           HEALTHCHECK_URL: ${{ inputs.healthcheck_url }}
           ADDITIONAL_SWARM_SERVICES: ${{ inputs.additional_swarm_services }}
-          IMAGE_REF: ${{ needs.promote-and-scan.outputs.image_ref }}
+          IMAGE_REF: ${{ steps.image_ref.outputs.image_ref }}
           RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
           SERVICE_NAME: ${{ inputs.service_name }}
           RELEASE_COMMIT: ${{ needs.promote-and-scan.outputs.release_commit }}
@@ -1107,7 +1131,7 @@ jobs:
           SECRET_VARIABLE: ${{ inputs.secret_variable }}
           IMAGE_VARIABLE: ${{ inputs.image_variable }}
           HEALTHCHECK_URL: ${{ inputs.healthcheck_url }}
-          IMAGE_REF: ${{ needs.promote-and-scan.outputs.image_ref }}
+          IMAGE_REF: ${{ steps.image_ref.outputs.image_ref }}
           RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
           SWARM_ENV_FILE: ${{ env.SWARM_PROD_ENV_FILE }}
           SWARM_DOCKER_NETWORK: ${{ env.SWARM_PROD_NETWORK }}
