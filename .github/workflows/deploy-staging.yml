@@ -23,6 +23,11 @@ on:
       infisical_path:
         required: true
         type: string
+      shared_infisical_path:
+        required: false
+        type: string
+        default: ""
+        description: Shared Infisical path to export (e.g., /shared/security/internal). Leave empty if service has no shared secrets.
       secret_variable:
         required: true
         type: string
@@ -572,6 +577,7 @@ jobs:
           file-output-path: /myschoolhr-runtime-service.env
 
       - name: Fetch shared staging secrets from Infisical using OIDC
+        if: inputs.shared_infisical_path != ''
         uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
         with:
           method: oidc
@@ -580,15 +586,21 @@ jobs:
           domain: ${{ vars.INFISICAL_DOMAIN }}
           env-slug: staging
           project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
-          secret-path: /shared/security/internal
+          secret-path: ${{ inputs.shared_infisical_path }}
           recursive: true
           export-type: file
           file-output-path: /myschoolhr-runtime-shared.env
 
       - name: Merge service and shared runtime environments
         run: |
-          cat /myschoolhr-runtime-service.env /myschoolhr-runtime-shared.env > /myschoolhr-runtime.env
-          rm /myschoolhr-runtime-service.env /myschoolhr-runtime-shared.env
+          if [[ -f /myschoolhr-runtime-service.env ]]; then
+            cp /myschoolhr-runtime-service.env /myschoolhr-runtime.env
+          fi
+          if [[ -f /myschoolhr-runtime-shared.env ]]; then
+            cat /myschoolhr-runtime-shared.env >> /myschoolhr-runtime.env
+            rm /myschoolhr-runtime-shared.env
+          fi
+          rm -f /myschoolhr-runtime-service.env
 
       - name: Validate deployed runtime configuration
         env:
