@@ -585,6 +585,51 @@ jobs:
                   temporary_path.unlink()
           PY
 
+      - name: Validate deployed runtime configuration
+        env:
+          RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
+          EXPECTED_ENVIRONMENT: production
+          SERVICE_NAME: ${{ inputs.service_name }}
+        run: |
+          python3 - "$RUNTIME_ENV_FILE" "$EXPECTED_ENVIRONMENT" "$SERVICE_NAME" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          expected = sys.argv[2]
+          service_name = sys.argv[3]
+          try:
+              lines = path.read_text(encoding="utf-8").splitlines()
+          except (OSError, UnicodeError):
+              raise SystemExit("Could not read the runtime configuration file as UTF-8.")
+
+          seen = set()
+          environment = None
+          for line_number, line in enumerate(lines, start=1):
+              stripped = line.strip()
+              if not stripped or stripped.startswith("#"):
+                  continue
+              key, separator, value = stripped.partition("=")
+              if not separator or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
+                  raise SystemExit(f"Runtime configuration line {line_number} is not KEY=VALUE.")
+              if key in seen:
+                  raise SystemExit(f"Runtime configuration sets {key} more than once.")
+              seen.add(key)
+              if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                  value = value[1:-1]
+              lowered = value.lower()
+              if "localhost" in lowered or "127.0.0.1" in lowered or "::1" in lowered:
+                  raise SystemExit(f"Runtime configuration value for {key} points at localhost.")
+              if key == "MYSCHOOLHR_ENVIRONMENT":
+                  environment = value
+
+          if environment is not None and environment != expected:
+              raise SystemExit(f"Runtime configuration must set MYSCHOOLHR_ENVIRONMENT={expected}.")
+          if service_name != "myschoolhr-gateway" and environment is None:
+              raise SystemExit(f"Runtime configuration must set MYSCHOOLHR_ENVIRONMENT={expected}.")
+          PY
+
       - name: Authenticate to GCP via Workload Identity Federation (pull)
         if: steps.config.outputs.cloud_provider == 'gcp'
         id: gcp_auth_pull
