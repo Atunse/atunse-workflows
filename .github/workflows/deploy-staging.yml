@@ -569,73 +569,26 @@ jobs:
           export-type: file
           # Infisical writes this path beneath GITHUB_WORKSPACE without
           # normalizing parent-directory segments.
-          file-output-path: /myschoolhr-runtime.env
+          file-output-path: /myschoolhr-runtime-service.env
 
-      - name: Convert Gateway runtime secret to strict KEY=value format
-        if: inputs.service_name == 'myschoolhr-gateway'
-        env:
-          RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
+      - name: Fetch shared staging secrets from Infisical using OIDC
+        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          domain: ${{ vars.INFISICAL_DOMAIN }}
+          env-slug: staging
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          secret-path: /shared/security/internal
+          recursive: true
+          export-type: file
+          file-output-path: /myschoolhr-runtime-shared.env
+
+      - name: Merge service and shared runtime environments
         run: |
-          python3 - "$RUNTIME_ENV_FILE" <<'PY'
-          import os
-          import re
-          import sys
-          import tempfile
-          from pathlib import Path
-
-          path = Path(sys.argv[1])
-          allowed = {"GATEWAY_RABBITMQ_URL", "INTERNAL_SERVICE_SECRET", "GATEWAY_CONFIG_FILE"}
-
-          try:
-              content = path.read_text(encoding="utf-8")
-          except (OSError, UnicodeError):
-              raise SystemExit("Could not read the Gateway runtime secret file as UTF-8.")
-
-          values = {}
-          for line_number, line in enumerate(content.splitlines(), start=1):
-              key, separator, wrapped_value = line.partition("=")
-              if not separator or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
-                  raise SystemExit(f"Gateway runtime secret line {line_number} is not KEY=VALUE.")
-              if key not in allowed:
-                  raise SystemExit(f"Gateway runtime secret contains an unsupported key: {key}.")
-              if key in values:
-                  raise SystemExit(f"Gateway runtime secret sets {key} more than once.")
-              if len(wrapped_value) < 2 or not (
-                  wrapped_value.startswith("'") and wrapped_value.endswith("'")
-              ):
-                  raise SystemExit(
-                      f"Gateway runtime secret value for {key} does not match the Infisical file export format."
-                  )
-
-              value = wrapped_value[1:-1]
-              if not value:
-                  raise SystemExit(f"Gateway runtime secret value for {key} is empty.")
-              if value.startswith(("'", '"')):
-                  raise SystemExit(
-                      f"Gateway runtime secret value for {key} itself begins with a quote and is invalid."
-                  )
-              values[key] = value
-
-          missing = allowed.difference(values)
-          if missing:
-              raise SystemExit(
-                  "Gateway runtime secret is missing required keys: " + ", ".join(sorted(missing)) + "."
-              )
-
-          normalized = "".join(f"{key}={values[key]}\n" for key in sorted(values))
-          temporary_path = None
-          try:
-              with tempfile.NamedTemporaryFile(
-                  mode="w", encoding="utf-8", newline="\n", dir=path.parent, delete=False
-              ) as temporary_file:
-                  temporary_path = Path(temporary_file.name)
-                  temporary_file.write(normalized)
-              os.chmod(temporary_path, 0o600)
-              os.replace(temporary_path, path)
-          finally:
-              if temporary_path is not None and temporary_path.exists():
-                  temporary_path.unlink()
-          PY
+          cat /myschoolhr-runtime-service.env /myschoolhr-runtime-shared.env > /myschoolhr-runtime.env
+          rm /myschoolhr-runtime-service.env /myschoolhr-runtime-shared.env
 
       - name: Validate deployed runtime configuration
         env:
