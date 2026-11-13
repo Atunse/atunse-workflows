@@ -472,6 +472,8 @@ jobs:
           echo "platform=$PLATFORM" >> "$GITHUB_OUTPUT"
 
       - name: Scan staging image before release promotion
+        # Same opt-out as reusable-ci.yml: CI_SKIP_SCAN=true skips this scan.
+        if: vars.CI_SKIP_SCAN != 'true'
         env:
           # Use the platform recorded in the staging image, not the runner's
           # default architecture.

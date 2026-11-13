@@ -553,6 +553,8 @@ jobs:
           "$install_dir/trivy" --version
 
       - name: Scan published image
+        # Same opt-out as reusable-ci.yml: CI_SKIP_SCAN=true skips this scan.
+        if: vars.CI_SKIP_SCAN != 'true'
         env:
           # The published image may target ARM64 while the GitHub runner is
           # AMD64. Scan the same platform that the build actually produced.
