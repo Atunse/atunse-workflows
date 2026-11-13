@@ -540,55 +540,44 @@ jobs:
           file-output-path: /myschoolhr-runtime-shared.env
 
       - name: Normalize Infisical runtime exports
+        env:
+          GITHUB_WORKSPACE_PATH: ${{ github.workspace }}
         run: |
           python3 <<'PY'
+          import os
           import re
-          import sys
           from pathlib import Path
 
           def normalize_file(input_path, output_path):
               """Convert Infisical KEY='value' format to KEY=value format."""
-              try:
-                  content = Path(input_path).read_text(encoding="utf-8")
-              except (OSError, UnicodeError):
-                  raise SystemExit(f"Could not read {input_path} as UTF-8.")
-
+              content = Path(input_path).read_text(encoding="utf-8")
               normalized = []
               for line_number, line in enumerate(content.splitlines(), start=1):
                   stripped = line.strip()
                   if not stripped or stripped.startswith("#"):
                       continue
-
                   key, separator, value = stripped.partition("=")
                   if not separator or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
                       raise SystemExit(f"{input_path} line {line_number} is not KEY=VALUE.")
-
-                  # Strip surrounding quotes if present
                   value = value.strip()
                   if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
                       value = value[1:-1]
-
                   if not value:
                       raise SystemExit(f"{input_path} line {line_number}: {key} is empty.")
-
                   normalized.append(f"{key}={value}")
-
               Path(output_path).write_text("\n".join(normalized) + "\n", encoding="utf-8")
 
-          # Normalize service export
+          workspace = os.environ["GITHUB_WORKSPACE_PATH"]
           normalize_file(
-              "/home/runner/work/myschoolhr-gateway/myschoolhr-gateway/myschoolhr-runtime-service.env",
-              "/home/runner/work/myschoolhr-gateway/myschoolhr-gateway/myschoolhr-runtime-service-normalized.env"
+              f"{workspace}/myschoolhr-runtime-service.env",
+              f"{workspace}/myschoolhr-runtime-service-normalized.env"
           )
-
-          # Normalize shared export if it exists
-          shared_path = "/home/runner/work/myschoolhr-gateway/myschoolhr-gateway/myschoolhr-runtime-shared.env"
+          shared_path = f"{workspace}/myschoolhr-runtime-shared.env"
           if Path(shared_path).exists():
               normalize_file(
                   shared_path,
-                  "/home/runner/work/myschoolhr-gateway/myschoolhr-gateway/myschoolhr-runtime-shared-normalized.env"
+                  f"{workspace}/myschoolhr-runtime-shared-normalized.env"
               )
-
           print("Infisical exports normalized successfully")
           PY
 
