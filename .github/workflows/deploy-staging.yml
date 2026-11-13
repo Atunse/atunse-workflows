@@ -644,22 +644,49 @@ jobs:
           original_service="${workspace}/myschoolhr-runtime-service.env"
           original_shared="${workspace}/myschoolhr-runtime-shared.env"
 
-          # Start with empty file
-          : > "$RUNTIME_ENV_FILE"
+          # Build merged file with deduplication (service-specific wins over shared)
+          python3 - "$RUNTIME_ENV_FILE" "$service_file" "$shared_file" "$original_service" "$original_shared" <<'PY'
+          import sys
+          from pathlib import Path
 
-          # Append service secrets if present
-          if [[ -f "$service_file" ]]; then
-            cat "$service_file" >> "$RUNTIME_ENV_FILE"
-          elif [[ -f "$original_service" ]]; then
-            cat "$original_service" >> "$RUNTIME_ENV_FILE"
-          fi
+          output_path = Path(sys.argv[1])
+          service_normalized = Path(sys.argv[2])
+          shared_normalized = Path(sys.argv[3])
+          service_original = Path(sys.argv[4])
+          shared_original = Path(sys.argv[5])
 
-          # Append shared secrets if present
-          if [[ -f "$shared_file" ]]; then
-            cat "$shared_file" >> "$RUNTIME_ENV_FILE"
-          elif [[ -f "$original_shared" ]]; then
-            cat "$original_shared" >> "$RUNTIME_ENV_FILE"
-          fi
+          def read_keys(path):
+              """Return dict of KEY=VALUE pairs, first occurrence wins."""
+              result = {}
+              if not path.exists():
+                  return result
+              for line in path.read_text(encoding="utf-8").splitlines():
+                  stripped = line.strip()
+                  if not stripped or stripped.startswith("#"):
+                      continue
+                  key, sep, value = stripped.partition("=")
+                  if sep and key not in result:
+                      result[key] = value
+              return result
+
+          # Service-specific takes precedence
+          merged = {}
+          # First add shared (lower precedence)
+          for src in (shared_normalized, shared_original):
+              for k, v in read_keys(src).items():
+                  if k not in merged:
+                      merged[k] = v
+          # Then add service-specific (higher precedence, overrides shared)
+          for src in (service_normalized, service_original):
+              for k, v in read_keys(src).items():
+                  merged[k] = v
+
+          if not merged:
+              raise SystemExit("No runtime environment variables found after merge.")
+
+          output_path.write_text("".join(f"{k}={v}\n" for k, v in sorted(merged.items())), encoding="utf-8")
+          print(f"Merged {len(merged)} unique environment variables")
+          PY
 
           # Cleanup temporary files
           rm -f "$service_file" "$shared_file" "$original_service" "$original_shared"
