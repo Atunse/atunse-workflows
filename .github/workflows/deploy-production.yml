@@ -23,6 +23,11 @@ on:
         type: string
         default: ""
         description: Shared Infisical path to export (e.g., /shared/security/internal). Leave empty if service has no shared secrets.
+      runtime_env_allowlist:
+        required: false
+        type: string
+        default: ""
+        description: Comma-separated list of allowed keys in the final runtime env file. Empty means allow all keys.
       secret_variable:
         required: true
         type: string
@@ -584,6 +589,7 @@ jobs:
       - name: Merge normalized runtime environments
         env:
           RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
+          RUNTIME_ENV_ALLOWLIST: ${{ inputs.runtime_env_allowlist }}
         run: |
           set -Eeuo pipefail
           workspace="${GITHUB_WORKSPACE}"
@@ -593,7 +599,7 @@ jobs:
           original_shared="${workspace}/myschoolhr-runtime-shared.env"
 
           # Build merged file with deduplication (service-specific wins over shared)
-          python3 - "$RUNTIME_ENV_FILE" "$service_file" "$shared_file" "$original_service" "$original_shared" <<'PY'
+          python3 - "$RUNTIME_ENV_FILE" "$service_file" "$shared_file" "$original_service" "$original_shared" "$RUNTIME_ENV_ALLOWLIST" <<'PY'
           import sys
           from pathlib import Path
 
@@ -602,6 +608,7 @@ jobs:
           shared_normalized = Path(sys.argv[3])
           service_original = Path(sys.argv[4])
           shared_original = Path(sys.argv[5])
+          allowlist_raw = sys.argv[6].strip()
 
           def read_keys(path):
               """Return dict of KEY=VALUE pairs, first occurrence wins."""
@@ -628,6 +635,14 @@ jobs:
           for src in (service_normalized, service_original):
               for k, v in read_keys(src).items():
                   merged[k] = v
+
+          # Apply allowlist filter if provided
+          if allowlist_raw:
+              allowed = {k.strip() for k in allowlist_raw.split(",") if k.strip()}
+              dropped = set(merged) - allowed
+              if dropped:
+                  print(f"Filtered out {len(dropped)} keys not in allowlist: {', '.join(sorted(dropped))}")
+              merged = {k: v for k, v in merged.items() if k in allowed}
 
           if not merged:
               raise SystemExit("No runtime environment variables found after merge.")
