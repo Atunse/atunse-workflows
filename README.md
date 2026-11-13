@@ -52,6 +52,13 @@ promote untested changes.
 
 The caller supplies `service_name`, `language`, `swarm_service`,
 `infisical_path`, `secret_variable`, `image_variable`, and `healthcheck_url`.
+Optional inputs: `shared_infisical_path` fetches an additional shared
+Infisical folder (for example `/shared/security/internal`) and merges it
+with the service export; `runtime_env_allowlist` (comma-separated keys)
+filters the merged file for services with strict env loaders such as the
+Gateway. Infisical's quoted `KEY='value'` export is normalized to
+`KEY=value`, and duplicate keys are deduplicated with the service-specific
+value winning over the shared one.
 Python callers may also supply `test_runner` and `test_settings_module`;
 Auth uses `django` with `myschoolhr_auth.settings.local`.
 After CI succeeds, the workflow reads the provider-neutral image name for

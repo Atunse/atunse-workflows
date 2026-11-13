@@ -211,4 +211,8 @@ SWARM_STAGING_NETWORK, SWARM_PROD_NETWORK                   <- both providers
 
 `service_name`, `language`, `swarm_service`, `infisical_path`,
 `secret_variable`, `image_variable`, `healthcheck_url` - copy another
-repo's caller files as the template, change only these seven values.
+repo's caller files as the template, change only these values. Optional
+inputs `shared_infisical_path` (an extra shared Infisical folder merged
+into the runtime env, e.g. `/shared/security/internal`) and
+`runtime_env_allowlist` (comma-separated keys for services with strict
+env loaders, e.g. the Gateway) are set per caller when needed.
