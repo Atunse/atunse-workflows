@@ -581,7 +581,7 @@ jobs:
           cache: true
 
   deploy:
-    if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main' && !startsWith(github.head_ref, 'release/') && needs.check-staging-infra.outputs.decision == 'deploy'
+    if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main' && !startsWith(github.head_ref, 'release/') && needs.check-staging-infra.outputs.decision == 'deploy' && needs.build-scan.result == 'success'
     name: Deploy ${{ inputs.service_name }} to staging
     runs-on: ubuntu-latest
     environment: staging
@@ -1118,7 +1118,7 @@ jobs:
             if [[ "$deployment_committed" != true ]]; then
               echo "Deployment failed; rolling back updated staging services." >&2
               for migrate_service in ${migration_services[@]+"${migration_services[@]}"}; do
-                docker service rm -f "$migrate_service" >/dev/null 2>&1 || true
+                docker service rm "$migrate_service" >/dev/null 2>&1 || true
               done
               for updated_service in "${updated_services[@]}"; do
                 docker service rollback --detach=false "$updated_service" || \
@@ -1157,7 +1157,9 @@ jobs:
             migrate_entrypoint="${migration_line%%|*}"
             migrate_arg_string="${migration_line#*|}"
             migrate_service="migrate-${primary_service##*_}-${migration_index}-${migration_run}"
-            create_cmd=(docker service create --mode replicated-job
+            # --detach is required: docker service create waits for a
+            # replicated-job to complete, and a failed job never completes.
+            create_cmd=(docker service create --detach --mode replicated-job
               --name "$migrate_service"
               --network myschoolhr-staging-net
               --secret "source=$new_secret,target=runtime_env"
