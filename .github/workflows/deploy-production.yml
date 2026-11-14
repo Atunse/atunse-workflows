@@ -41,6 +41,11 @@ on:
         required: false
         type: string
         default: ""
+      migration_commands:
+        required: false
+        type: string
+        default: "[]"
+        description: 'JSON array of one-shot migration jobs run before the service update, e.g. [{"entrypoint":"/app/manage","args":["migrate"]}]'
     secrets:
       INFRA_REPOSITORY_READ_TOKEN:
         description: Read-only token for the private myschoolhr-infra repository
@@ -927,6 +932,7 @@ jobs:
           SECRET_VARIABLE: ${{ inputs.secret_variable }}
           IMAGE_VARIABLE: ${{ inputs.image_variable }}
           HEALTHCHECK_URL: ${{ inputs.healthcheck_url }}
+          MIGRATION_COMMANDS: ${{ inputs.migration_commands }}
           ADDITIONAL_SWARM_SERVICES: ${{ inputs.additional_swarm_services }}
           IMAGE_REF: ${{ steps.image_ref.outputs.image_ref }}
           RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
@@ -957,7 +963,7 @@ jobs:
             echo "::error::Invalid Swarm image variable '$IMAGE_VARIABLE'."
             exit 1
           }
-          [[ "$HEALTHCHECK_URL" =~ ^http://myschoolhr-[a-z0-9-]+:[0-9]{1,5}(/health|/_gateway/health)$ ]] || {
+          [[ "$HEALTHCHECK_URL" =~ ^http://myschoolhr-[a-z0-9-]+:[0-9]{1,5}(/health|/_gateway/health|/_health/live)$ ]] || {
             echo "::error::Health check URL must name a service on the overlay: http://<service>:<port>/health (no service publishes a port)."
             exit 1
           }
@@ -965,6 +971,19 @@ jobs:
             echo "::error::Deployment image reference is not an immutable OCI digest."
             exit 1
           }
+          if ! jq -e '
+            type == "array" and length <= 8 and all(.[];
+              type == "object" and
+              ((has("entrypoint") | not) or
+                (.entrypoint | type == "string" and test("^/[A-Za-z0-9_./-]{1,128}$"))) and
+              (.args | type == "array" and length > 0 and length <= 16 and
+                all(.[]; type == "string" and test("^[A-Za-z0-9_.,:/@=+%~^-]{1,128}$")))
+            )
+          ' <<< "$MIGRATION_COMMANDS" >/dev/null; then
+            echo "::error::migration_commands must be a JSON array of {\"entrypoint\":\"/path\",\"args\":[\"...\"]} jobs."
+            exit 1
+          fi
+          MIGRATION_JOB_LINES="$(jq -r '.[] | "\(.entrypoint // "")|\(.args | join(" "))"' <<< "$MIGRATION_COMMANDS")"
           test -s "$RUNTIME_ENV_FILE" || {
             echo "::error::Infisical did not produce a non-empty runtime configuration file."
             exit 1
@@ -1009,7 +1028,7 @@ jobs:
               ;;
           esac
           "${SSH[@]}" "docker secret create '$SECRET_NAME' -" < "$RUNTIME_ENV_FILE"
-          "${SSH[@]}" bash -s -- "$SWARM_SERVICE" "$ADDITIONAL_SWARM_SERVICES" "$IMAGE_REF" "$SECRET_NAME" "$SECRET_VARIABLE" "$IMAGE_VARIABLE" "$SWARM_PROD_ENV_FILE" "$DOCKER_CONFIG_PATH" "$HEALTHCHECK_URL" <<'REMOTE'
+          "${SSH[@]}" bash -s -- "$SWARM_SERVICE" "$ADDITIONAL_SWARM_SERVICES" "$IMAGE_REF" "$SECRET_NAME" "$SECRET_VARIABLE" "$IMAGE_VARIABLE" "$SWARM_PROD_ENV_FILE" "$DOCKER_CONFIG_PATH" "$HEALTHCHECK_URL" "$MIGRATION_JOB_LINES" <<'REMOTE'
           set -Eeuo pipefail
           primary_service="$1"
           extra_services="$2"
@@ -1020,7 +1039,9 @@ jobs:
           swarm_env_file="$7"
           export DOCKER_CONFIG="$8"
           healthcheck_url="$9"
+          migration_jobs="${10}"
           updated_services=()
+          migration_services=()
           old_secrets=()
           deployment_committed=false
           env_file_temp=""
@@ -1029,6 +1050,9 @@ jobs:
             trap - ERR
             if [[ "$deployment_committed" != true ]]; then
               echo "Deployment failed; rolling back updated production services." >&2
+              for migrate_service in ${migration_services[@]+"${migration_services[@]}"}; do
+                docker service rm -f "$migrate_service" >/dev/null 2>&1 || true
+              done
               for updated_service in "${updated_services[@]}"; do
                 docker service rollback --detach=false "$updated_service" || \
                   echo "Rollback failed for Swarm service '$updated_service'." >&2
@@ -1058,6 +1082,46 @@ jobs:
               [[ -z "$service" ]] || services+=("$service")
             done <<< "$extra_services"
           fi
+          migration_index=0
+          migration_run="$(date +%s)-$RANDOM"
+          while IFS= read -r migration_line; do
+            [[ -z "$migration_line" ]] && continue
+            migration_index=$((migration_index + 1))
+            migrate_entrypoint="${migration_line%%|*}"
+            migrate_arg_string="${migration_line#*|}"
+            migrate_service="migrate-${primary_service##*_}-${migration_index}-${migration_run}"
+            create_cmd=(docker service create --mode replicated-job
+              --name "$migrate_service"
+              --network myschoolhr-net
+              --secret "source=$new_secret,target=runtime_env"
+              --env "MYSCHOOLHR_RUNTIME_ENV_FILE=/run/secrets/runtime_env"
+              --restart-condition none
+              --with-registry-auth)
+            [[ -z "$migrate_entrypoint" ]] || create_cmd+=(--entrypoint "$migrate_entrypoint")
+            read -ra migrate_argv <<< "$migrate_arg_string"
+            create_cmd+=("$image_ref" ${migrate_argv[@]+"${migrate_argv[@]}"})
+            "${create_cmd[@]}"
+            migration_services+=("$migrate_service")
+            migrate_deadline=$(( $(date +%s) + 600 ))
+            migrate_finished=false
+            while (( $(date +%s) < migrate_deadline )); do
+              task_state="$(docker service ps --no-trunc --format '{{.CurrentState}}' "$migrate_service" 2>/dev/null | head -n 1)"
+              case "$task_state" in
+                *Running*|*Pending*|*Preparing*|*Assigned*|*Accepted*|*Starting*|"") sleep 3 ;;
+                *) migrate_finished=true; break ;;
+              esac
+            done
+            final_state="$(docker service ps --no-trunc --format '{{.CurrentState}}|{{.Error}}' "$migrate_service" | head -n 1)"
+            IFS='|' read -r final_current final_error <<< "$final_state"
+            if [[ "$migrate_finished" != true || "$final_current" != *Complete* || "$final_current" == *Failed* || -n "$final_error" ]]; then
+              echo "Migration command ${migration_index} for $primary_service did not complete successfully." >&2
+              docker service logs --raw --timestamps --tail 200 "$migrate_service" >&2 || true
+              false
+            fi
+            echo "Migration command ${migration_index} completed for $primary_service."
+            docker service rm "$migrate_service" >/dev/null
+            unset 'migration_services[${#migration_services[@]}-1]'
+          done <<< "$migration_jobs"
           for service in "${services[@]}"; do
             [[ "$service" =~ ^[a-zA-Z0-9_.-]+$ ]] || {
               echo "Invalid Swarm service name '$service'." >&2
@@ -1133,6 +1197,7 @@ jobs:
           SECRET_VARIABLE: ${{ inputs.secret_variable }}
           IMAGE_VARIABLE: ${{ inputs.image_variable }}
           HEALTHCHECK_URL: ${{ inputs.healthcheck_url }}
+          MIGRATION_COMMANDS: ${{ inputs.migration_commands }}
           IMAGE_REF: ${{ steps.image_ref.outputs.image_ref }}
           RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
           SWARM_ENV_FILE: ${{ env.SWARM_PROD_ENV_FILE }}
@@ -1157,7 +1222,7 @@ jobs:
             echo "::error::Invalid Swarm runtime variable name."
             exit 1
           }
-          [[ "$HEALTHCHECK_URL" =~ ^http://myschoolhr-[a-z0-9-]+:[0-9]{1,5}(/health|/_gateway/health)$ ]] || {
+          [[ "$HEALTHCHECK_URL" =~ ^http://myschoolhr-[a-z0-9-]+:[0-9]{1,5}(/health|/_gateway/health|/_health/live)$ ]] || {
             echo "::error::Health check URL must name a service on the private overlay."
             exit 1
           }
@@ -1193,6 +1258,18 @@ jobs:
             echo "::error::Infisical did not produce a non-empty runtime configuration file."
             exit 1
           }
+          if ! jq -e '
+            type == "array" and length <= 8 and all(.[];
+              type == "object" and
+              ((has("entrypoint") | not) or
+                (.entrypoint | type == "string" and test("^/[A-Za-z0-9_./-]{1,128}$"))) and
+              (.args | type == "array" and length > 0 and length <= 16 and
+                all(.[]; type == "string" and test("^[A-Za-z0-9_.,:/@=+%~^-]{1,128}$")))
+            )
+          ' <<< "$MIGRATION_COMMANDS" >/dev/null; then
+            echo "::error::migration_commands must be a JSON array of {\"entrypoint\":\"/path\",\"args\":[\"...\"]} jobs."
+            exit 1
+          fi
 
           workdir="$(mktemp -d "$RUNNER_TEMP/myschoolhr-ssm.XXXXXX")"
           object_key="deploy/${DEPLOY_ENVIRONMENT}/${GITHUB_REPOSITORY}/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/${GITHUB_SHA}"
@@ -1227,6 +1304,7 @@ jobs:
             --arg secret_variable "$SECRET_VARIABLE" \
             --arg image_variable "$IMAGE_VARIABLE" \
             --arg healthcheck_url "$HEALTHCHECK_URL" \
+            --arg migration_commands "$MIGRATION_COMMANDS" \
             --arg registry "$AWS_REGISTRY" \
             --arg region "$AWS_REGION" \
             --arg docker_network "$SWARM_DOCKER_NETWORK" \
@@ -1234,7 +1312,7 @@ jobs:
             --arg service "$SWARM_SERVICE" \
             --arg additional "$ADDITIONAL_SWARM_SERVICES" \
             --arg environment "$DEPLOY_ENVIRONMENT" \
-            '{swarm_env_file:$swarm_env_file,healthcheck_image:$healthcheck_image,image_ref:$image_ref,secret_variable:$secret_variable,image_variable:$image_variable,healthcheck_url:$healthcheck_url,registry:$registry,region:$region,docker_network:$docker_network,environment:$environment,secret_name:$secret_name,services:([$service]+($additional|split("\n")|map(select(length>0))))}' \
+            '{swarm_env_file:$swarm_env_file,healthcheck_image:$healthcheck_image,image_ref:$image_ref,secret_variable:$secret_variable,image_variable:$image_variable,healthcheck_url:$healthcheck_url,migration_commands:($migration_commands|fromjson),registry:$registry,region:$region,docker_network:$docker_network,environment:$environment,secret_name:$secret_name,services:([$service]+($additional|split("\n")|map(select(length>0))))}' \
             > "$workdir/context.json"
           install -m 600 "$RUNTIME_ENV_FILE" "$workdir/runtime.env"
           aws s3 cp "$workdir/context.json" "s3://${AWS_DEPLOYMENT_BUCKET}/${object_key}.context.json" \
