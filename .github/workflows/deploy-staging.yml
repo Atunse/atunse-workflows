@@ -59,6 +59,11 @@ on:
         type: string
         default: "[]"
         description: 'JSON array of one-shot migration jobs run before the service update, e.g. [{"entrypoint":"/app/manage","args":["migrate"]}]'
+      additional_service_commands:
+        required: false
+        type: string
+        default: "{}"
+        description: 'JSON object mapping companion Swarm service names to their command argv, used only when the service does not exist yet (AWS path). The service is created by cloning the primary service spec.'
     secrets:
       INFRA_REPOSITORY_READ_TOKEN:
         description: Read-only token for the private myschoolhr-infra repository
@@ -1261,6 +1266,7 @@ jobs:
           IMAGE_VARIABLE: ${{ inputs.image_variable }}
           HEALTHCHECK_URL: ${{ inputs.healthcheck_url }}
           MIGRATION_COMMANDS: ${{ inputs.migration_commands }}
+          ADDITIONAL_SERVICE_COMMANDS: ${{ inputs.additional_service_commands }}
           IMAGE_REF: ${{ steps.image_ref.outputs.image_ref }}
           RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
           SWARM_ENV_FILE: ${{ env.SWARM_STAGING_ENV_FILE }}
@@ -1332,6 +1338,16 @@ jobs:
             )
           ' <<< "$MIGRATION_COMMANDS" >/dev/null; then
             echo "::error::migration_commands must be a JSON array of {\"entrypoint\":\"/path\",\"args\":[\"...\"]} jobs."
+            exit 1
+          fi
+          if ! jq -e '
+            type == "object" and all(to_entries[];
+              (.key | type == "string" and test("^[a-zA-Z0-9_.-]{1,128}$")) and
+              (.value | type == "array" and length > 0 and length <= 16 and
+                all(.[]; type == "string" and test("^[A-Za-z0-9_.,:/@=+%~^-]{1,128}$")))
+            )
+          ' <<< "$ADDITIONAL_SERVICE_COMMANDS" >/dev/null; then
+            echo "::error::additional_service_commands must be a JSON object mapping service names to argv arrays."
             exit 1
           fi
           aws_initial_service_spec=""
@@ -1422,6 +1438,7 @@ jobs:
             --arg image_variable "$IMAGE_VARIABLE" \
             --arg healthcheck_url "$HEALTHCHECK_URL" \
             --arg migration_commands "$MIGRATION_COMMANDS" \
+            --arg additional_service_commands "$ADDITIONAL_SERVICE_COMMANDS" \
             --arg registry "$AWS_REGISTRY" \
             --arg region "$AWS_REGION" \
             --arg docker_network "$SWARM_DOCKER_NETWORK" \
@@ -1430,7 +1447,7 @@ jobs:
             --arg additional "$ADDITIONAL_SWARM_SERVICES" \
             --arg initial_service_spec "$aws_initial_service_spec" \
             --arg environment "$DEPLOY_ENVIRONMENT" \
-            '{swarm_env_file:$swarm_env_file,healthcheck_image:$healthcheck_image,deployment_timeout_seconds:($deployment_timeout_seconds|tonumber),image_ref:$image_ref,secret_variable:$secret_variable,image_variable:$image_variable,healthcheck_url:$healthcheck_url,migration_commands:($migration_commands|fromjson),registry:$registry,region:$region,docker_network:$docker_network,environment:$environment,secret_name:$secret_name,initial_service_spec:(if $initial_service_spec == "" then null else ($initial_service_spec|fromjson) end),services:([$service]+($additional|split("\n")|map(select(length>0))))}' \
+            '{swarm_env_file:$swarm_env_file,healthcheck_image:$healthcheck_image,deployment_timeout_seconds:($deployment_timeout_seconds|tonumber),image_ref:$image_ref,secret_variable:$secret_variable,image_variable:$image_variable,healthcheck_url:$healthcheck_url,migration_commands:($migration_commands|fromjson),additional_service_commands:($additional_service_commands|fromjson),registry:$registry,region:$region,docker_network:$docker_network,environment:$environment,secret_name:$secret_name,initial_service_spec:(if $initial_service_spec == "" then null else ($initial_service_spec|fromjson) end),services:([$service]+($additional|split("\n")|map(select(length>0))))}' \
             > "$workdir/context.json"
           install -m 600 "$RUNTIME_ENV_FILE" "$workdir/runtime.env"
           aws s3 cp "$workdir/context.json" "s3://${AWS_DEPLOYMENT_BUCKET}/${object_key}.context.json" \
