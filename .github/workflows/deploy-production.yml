@@ -781,8 +781,9 @@ jobs:
                   value = value.strip()
                   if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
                       value = value[1:-1]
-                  if not value:
-                      raise SystemExit(f"{input_path} line {line_number}: {key} is empty.")
+                  # Empty values are legitimate (e.g. PORTAL_GATEWAY_URL must be "" in same_zone mode).
+                  # A secret missing from Infisical never appears in the export, so this check only
+                  # ever rejected deliberately-empty values; the app's own config validation is the gate.
                   normalized.append(f"{key}={value}")
               Path(output_path).write_text("\n".join(normalized) + "\n", encoding="utf-8")
 
