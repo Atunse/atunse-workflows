@@ -758,12 +758,46 @@ jobs:
           echo "image_arch=$IMAGE_ARCH" >> "$GITHUB_OUTPUT"
         id: config
 
+      # GitHub blanks any job output containing a masked secret value, and a
+      # short Infisical secret (e.g. a timeout of "640") can appear inside an
+      # image digest - which silently emptied needs.build-scan.outputs.
+      # image_digest and failed every deploy at the check below. Resolve the
+      # digest here instead, inside the same job, where step outputs are not
+      # subject to that blanking.
+      - name: Authenticate to AWS for the image digest lookup
+        if: steps.config.outputs.cloud_provider == 'aws'
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ env.AWS_PUSH_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve deployed image digest from ECR
+        id: deployed_digest
+        if: steps.config.outputs.cloud_provider == 'aws'
+        env:
+          AWS_REGION: ${{ env.AWS_REGION }}
+          CANONICAL_IMAGE_NAME: ${{ needs.build-scan.outputs.image_name }}
+          IMAGE_TAG: sha-${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          set -euo pipefail
+          image_digest="$(aws ecr list-images \
+            --region "$AWS_REGION" \
+            --repository-name "$CANONICAL_IMAGE_NAME" \
+            --filter tagStatus=TAGGED \
+            --query "imageIds[?imageTag=='${IMAGE_TAG}'].imageDigest | [0]" \
+            --output text)"
+          [[ "$image_digest" =~ ^sha256:[a-f0-9]{64}$ ]] || {
+            echo "::error::Could not resolve the deployed image digest for tag ${IMAGE_TAG}."
+            exit 1
+          }
+          echo "digest=$image_digest" >> "$GITHUB_OUTPUT"
+
       - name: Resolve deployed image reference
         id: image_ref
         env:
           CLOUD_PROVIDER: ${{ steps.config.outputs.cloud_provider }}
           CANONICAL_IMAGE_NAME: ${{ needs.build-scan.outputs.image_name }}
-          IMAGE_DIGEST: ${{ needs.build-scan.outputs.image_digest }}
+          IMAGE_DIGEST: ${{ steps.deployed_digest.outputs.digest || needs.build-scan.outputs.image_digest }}
         run: |
           set -euo pipefail
           case "$CLOUD_PROVIDER" in
