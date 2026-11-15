@@ -1431,7 +1431,7 @@ jobs:
                  replicas: 1,
                  resources: $resource_limits,
                  restart: {condition: "on-failure", delay: "5s", max_attempts: 3, window: "120s"},
-                 update: {parallelism: 1, delay: "10s", failure_action: "rollback", monitor: "30s", order: "start-first"},
+                 update: {parallelism: 1, delay: "10s", failure_action: "rollback", monitor: "30s", order: "stop-first"},
                  rollback: {parallelism: 1, delay: "5s"},
                  logging: {driver: "json-file", options: {"max-size": "10m", "max-file": "3"}}
                }')"
@@ -1484,7 +1484,7 @@ jobs:
             --arg additional "$ADDITIONAL_SWARM_SERVICES" \
             --arg initial_service_spec "$aws_initial_service_spec" \
             --arg environment "$DEPLOY_ENVIRONMENT" \
-            '{swarm_env_file:$swarm_env_file,healthcheck_image:$healthcheck_image,deployment_timeout_seconds:($deployment_timeout_seconds|tonumber),image_ref:$image_ref,secret_variable:$secret_variable,image_variable:$image_variable,healthcheck_url:$healthcheck_url,migration_commands:($migration_commands|fromjson),additional_service_commands:($additional_service_commands|fromjson),registry:$registry,region:$region,docker_network:$docker_network,environment:$environment,secret_name:$secret_name,initial_service_spec:(if $initial_service_spec == "" then null else ($initial_service_spec|fromjson) end),services:([$service]+($additional|split("\n")|map(select(length>0))))}' \
+            '{swarm_env_file:$swarm_env_file,healthcheck_image:$healthcheck_image,deployment_timeout_seconds:($deployment_timeout_seconds|tonumber),image_ref:$image_ref,secret_variable:$secret_variable,image_variable:$image_variable,healthcheck_url:$healthcheck_url,migration_commands:($migration_commands|fromjson),additional_service_commands:($additional_service_commands|fromjson),registry:$registry,region:$region,docker_network:$docker_network,environment:$environment,secret_name:$secret_name,initial_service_spec:(if $initial_service_spec == "" then null else ($initial_service_spec|fromjson) end),update:{parallelism:1,delay:"10s",failure_action:"rollback",monitor:"30s",order:"stop-first"},services:([$service]+($additional|split("\n")|map(select(length>0))))}' \
             > "$workdir/context.json"
           install -m 600 "$RUNTIME_ENV_FILE" "$workdir/runtime.env"
           aws s3 cp "$workdir/context.json" "s3://${AWS_DEPLOYMENT_BUCKET}/${object_key}.context.json" \
