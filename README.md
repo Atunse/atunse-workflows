@@ -1,4 +1,4 @@
-# MySchoolHR shared workflows
+# Atunse shared workflows
 
 This repository contains reusable GitHub Actions workflows for service CI,
 staging deployments, and production release promotion.
@@ -19,31 +19,21 @@ source, dependencies, Docker configuration, and the validation image with
 Trivy. High and critical findings fail the workflow.
 
 Each repository must have the manifests, lockfiles, tests, and commands
-required by its selected language path. Backend tests use job-local,
-digest-pinned PostgreSQL, Redis, and RabbitMQ containers. Their data and
-credentials are discarded with the GitHub-hosted runner. The workflow
-overrides the runtime database, Redis, and RabbitMQ URLs so tests cannot
-reach Development backing services.
+required by its selected language path. Python services may use a frozen
+`uv.lock` environment or `requirements.txt`; Node services use pnpm. CI
+starts a job-local, digest-pinned PostgreSQL container only for services
+that declare a database requirement. The database and generated credentials
+are discarded with the GitHub-hosted runner.
 
-Media tests require a separate R2 test bucket. Store only
-`MEDIA_R2_ENDPOINT_URL`, `MEDIA_R2_BUCKET_NAME`, `MEDIA_R2_ACCESS_KEY_ID`,
-and `MEDIA_R2_SECRET_ACCESS_KEY` in Infisical at `/shared/ci/media-r2` in the
+Media integration tests require a separate disposable Cloudflare R2 test
+bucket. Store `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`,
+`R2_BUCKET`, and `R2_ENDPOINT` in Infisical at `/shared/ci/media-r2` in the
 selected `ci_env_slug` environment. Do not use the Development R2 bucket.
-The test writes and deletes a probe object, so this path must point to a
-dedicated disposable bucket.
-
-Platform's response-size test reads upstream limits from sibling `.env`
-files. Store only `CORE_UPSTREAM_MAX_BYTES`, `PAYMENT_UPSTREAM_MAX_BYTES`,
-and `NOTIFICATION_UPSTREAM_MAX_BYTES` in Infisical at
-`/shared/ci/platform-answer-limits` in the selected `ci_env_slug`
-environment. CI copies those non-secret values into temporary sibling files
-and removes them after the test. The test also needs
-`PLATFORM_SCHOOL_LIST_MAX_PAGE` from Platform's service configuration. The CI
-identity does not need read access to the other services' configuration.
+The test writes and removes objects in this bucket.
 
 Set the repository Actions variable `CI_SKIP_TESTS` to the exact string
 `"true"` to skip backend test commands and avoid starting the test
-containers. Lint, builds, and source/image scans remain enabled according
+database. Lint, builds, and source/image scans remain enabled according
 to their separate settings. If the variable is missing, empty, or any value
 other than exact lowercase `true`, tests run. Do not use this bypass to
 promote untested changes.
@@ -59,10 +49,10 @@ filters the merged file for services with strict env loaders such as the
 Gateway. Infisical's quoted `KEY='value'` export is normalized to
 `KEY=value`, and duplicate keys are deduplicated with the service-specific
 value winning over the shared one.
-Python callers may also supply `test_runner` and `test_settings_module`;
-Auth uses `django` with `myschoolhr_auth.settings.local`.
+Python callers may also supply `test_runner` and `test_settings_module` for
+Django services.
 After CI succeeds, the workflow reads the provider-neutral image name for
-the caller repository from the pinned `myschoolhr-infra` inventory, builds
+the caller repository from the pinned `atunse-infra` inventory, builds
 and scans the image, publishes it to the selected cloud registry by commit
 tag, resolves the digest, fetches runtime configuration from Infisical using
 GitHub OIDC, and deploys the digest to the staging Swarm service. A
@@ -123,7 +113,7 @@ Configure separate `staging` and `production` GitHub Environments. Configure
 `INFRA_REPOSITORY_READ_TOKEN` as described in `ONBOARDING.md` so deployment
 jobs can read the private image inventory. Staging reads the infra
 repository's `staging` branch; production reads `main`. No
-`MYSCHOOLHR_INFRA_REF` variable is required. Protect the infra `main` branch
+`ATUNSE_INFRA_REF` variable is required. Protect the infra `main` branch
 with review requirements because production deployments consume its latest
 inventory commit.
 
@@ -141,7 +131,7 @@ it once that backlog is actually addressed, not left on indefinitely.
 Set the repository variable `CI_SKIP_SCAN` to the exact string `"true"` the
 same way to skip both reusable CI Trivy steps
 (filesystem scan + built-image scan) - added 2026-10-26 after a live
-failure in Trivy's binary installer. All MySchoolHR Trivy scans explicitly
+failure in Trivy's binary installer. All Atunse Trivy scans explicitly
 pin the scanner to `v0.76.1` because the action's default `v0.63.0` release
 assets are unavailable. This variable skips the reusable CI scans only;
 the separate staging and production deployment image scans still run.
@@ -161,7 +151,7 @@ For staging, a feature or fix PR runs CI before merge. After it is merged
 into `staging`, the deployment workflow runs CI again on the merge result:
 
 1. Runs the service tests and reusable CI checks.
-2. Reads the canonical image inventory from `myschoolhr-infra` using
+2. Reads the canonical image inventory from `atunse-infra` using
    `INFRA_REPOSITORY_READ_TOKEN` (staging branch for staging; `main` for
    production).
 3. Reads the active provider, architecture, registry, deployment role,
@@ -223,7 +213,7 @@ Identity Federation / OIDC role assumption (no long-lived credential ever
 exists), OCI still uses the registry username/token pair (its one
 exception, since OCIR has no Workload Identity equivalent). **Do not also
 enable `modules/github_oidc`** (an existing, unused module in
-`myschoolhr-infra`, built for a different purpose) in the same AWS account -
+`atunse-infra`, built for a different purpose) in the same AWS account -
 AWS allows only one IAM OIDC provider per issuer URL per account, and
 `modules/aws_registry` creates its own.
 
@@ -266,8 +256,8 @@ protection guidance.
 
 ## Operations
 
-Docker builds and Swarm deployments are run by the operator in the approved
-Vagrant environment. These workflows require the stacks, networks, external
-bootstrap secrets, and manager-side interpolation files to exist before the
-first automated service update. See the infrastructure
-[Swarm guide](../myschoolhr-infra/swarm/README.md).
+Docker builds and Swarm deployments are run in CI and on the approved
+deployment hosts, not on the developer workstation. These workflows require
+the stacks, networks, external bootstrap secrets, and manager-side
+interpolation files to exist before the first automated service update. See
+the deployment plan in `../atunse-docs/DEPLOYMENT.md`.

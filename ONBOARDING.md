@@ -83,7 +83,7 @@ logging in. Auth tokens are validated by the registry during login.
 ## 2. Private image inventory access for deployments
 
 The staging workflow reads the canonical image inventory from the `staging`
-branch of `myschoolhr-infra`; production reads it from `main`. Keep the infra
+branch of `atunse-infra`; production reads it from `main`. Keep the infra
 `staging` branch reviewed and current, and protect `main` with required
 reviews because each production deployment uses its latest committed
 inventory. No per-repository inventory SHA variable needs to be maintained.
@@ -92,7 +92,7 @@ repositories, configure this setting separately in every private service
 repository that calls the deploy workflows:
 
 - Secret `INFRA_REPOSITORY_READ_TOKEN`: a fine-grained token restricted to
-  `MySchoolHR/myschoolhr-infra` with **Contents: read-only** permission.
+  `jamesadewara/atunse-infra` with **Contents: read-only** permission.
   Do not use a token with write, administration, or organization permissions.
   Set an expiration and rotate it by updating each repository secret.
 The backend deployment callers use `secrets: inherit`; the repository secret
@@ -105,11 +105,11 @@ requirement.
 
 ```bash
 # Infisical UI
-Org Settings > Machine Identities > myschoolhr-github-actions   -> INFISICAL_IDENTITY_ID
+Org Settings > Machine Identities > atunse-github-actions   -> INFISICAL_IDENTITY_ID
 Project Settings > General > Slug                            -> INFISICAL_PROJECT_SLUG
 ```
 ```
-INFISICAL_OIDC_AUDIENCE = https://github.com/MySchoolHR
+INFISICAL_OIDC_AUDIENCE = https://github.com/jamesadewara
 INFISICAL_DOMAIN        = https://app.infisical.com
 ```
 
@@ -126,16 +126,14 @@ Systems Manager and does not need its SSH private key or host key. Terraform
 operator provisioning still uses the local SSH key and operator CIDR.
 Terraform does not create or update these values.
 
-**Step 2 - the SSH-only values used by OCI/GCP deployments, worked example using
-`35.175.144.247` / `myschoolhr_aws` - swap both for your own if different,
-type nothing else differently. **`-i ~/.ssh/myschoolhr_aws` is required** -
-plain `ssh` with no `-i` tries your default keys and fails with
-"Permission denied (publickey)". Don't use `sudo ssh` either - that's a
-different, unrelated problem:
+**Step 2 - the SSH-only values used by OCI/GCP deployments.** Replace
+`<manager-ip>` and `<ssh-key>` with the operator's configured values.
+Provide the explicit SSH key so the command does not rely on an unrelated
+default identity:
 ```bash
-ssh-keyscan 35.175.144.247                                                      # -> SWARM_SSH_KNOWN_HOSTS (same value, both environments)
-ssh -i ~/.ssh/myschoolhr_aws ubuntu@35.175.144.247 'realpath ~/swarm/.env.staging'  # -> SWARM_STAGING_ENV_FILE, staging environment
-ssh -i ~/.ssh/myschoolhr_aws ubuntu@35.175.144.247 'realpath ~/swarm/.env'          # -> SWARM_PROD_ENV_FILE, prod environment
+ssh-keyscan <manager-ip>                                                           # -> SWARM_SSH_KNOWN_HOSTS
+ssh -i ~/.ssh/<ssh-key> ubuntu@<manager-ip> 'realpath ~/swarm/.env.staging'       # -> SWARM_STAGING_ENV_FILE
+ssh -i ~/.ssh/<ssh-key> ubuntu@<manager-ip> 'realpath ~/swarm/.env'               # -> SWARM_PROD_ENV_FILE
 ```
 
 Store `SWARM_STAGING_ENV_FILE` in the Staging Infisical environment and
@@ -145,7 +143,7 @@ Store `SWARM_STAGING_ENV_FILE` in the Staging Infisical environment and
 the stack. The workflows validate and use their matching environment's
 values.
 
-## 5. myschoolhr-workflows
+## 5. atunse-workflows
 
 Holds no vars/secrets of its own - don't set anything there.
 
@@ -165,7 +163,7 @@ PRODUCTION_MANUAL_GATE_REQUIRED = true
 
 `INFRA_REPOSITORY_READ_TOKEN` is configured separately in every private
 service repository as described in section 2. There is no
-`MYSCHOOLHR_INFRA_REF` variable.
+`ATUNSE_INFRA_REF` variable.
 
 Optional temporary CI bypass variables, also configured per service
 repository, are:

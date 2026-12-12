@@ -53,14 +53,14 @@ on:
         description: 'JSON object mapping companion Swarm service names to their command argv, used only when the service does not exist yet (AWS path). The service is created by cloning the primary service spec.'
     secrets:
       INFRA_REPOSITORY_READ_TOKEN:
-        description: Read-only token for the private myschoolhr-infra repository
+        description: Read-only token for the private atunse-infra repository
         required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: myschoolhr-production-${{ inputs.service_name }}
+  group: atunse-production-${{ inputs.service_name }}
   cancel-in-progress: false
 
 jobs:
@@ -106,7 +106,7 @@ jobs:
           if [[ "${PRODUCTION_INFRA_ENABLED:-}" == "true" ]]; then
             echo "decision=deploy" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::Production Swarm infrastructure is not currently provisioned (myschoolhr-infra's production_worker_enabled is off) - skipping the production deployment for ${{ inputs.service_name }}."
+            echo "::notice::Production Swarm infrastructure is not currently provisioned (atunse-infra's production_worker_enabled is off) - skipping the production deployment for ${{ inputs.service_name }}."
             echo "decision=skip" >> "$GITHUB_OUTPUT"
           fi
 
@@ -168,7 +168,7 @@ jobs:
       - name: Check out the private container image inventory
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: MySchoolHR/myschoolhr-infra
+          repository: jamesadewara/atunse-infra
           ref: main
           token: ${{ secrets.INFRA_REPOSITORY_READ_TOKEN }}
           path: .infra-image-inventory
@@ -766,7 +766,7 @@ jobs:
           oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
           domain: ${{ vars.INFISICAL_DOMAIN }}
           # Hardcoded, matching deploy-staging.yml's "staging" - confirmed via
-          # myschoolhr-infra's own infisical_environment_slug variable comment
+          # atunse-infra's own infisical_environment_slug variable comment
           # that this platform's real production Infisical environment slug
           # is "prod", not "production" (2026-10-27). One less per-repo
           # Environment variable to configure or get wrong.
@@ -777,7 +777,7 @@ jobs:
           export-type: file
           # Infisical writes this path beneath GITHUB_WORKSPACE without
           # normalizing parent-directory segments.
-          file-output-path: /myschoolhr-runtime-service.env
+          file-output-path: /atunse-runtime-service.env
 
       - name: Fetch shared production secrets from Infisical using OIDC
         if: inputs.shared_infisical_path != ''
@@ -792,7 +792,7 @@ jobs:
           secret-path: ${{ inputs.shared_infisical_path }}
           recursive: true
           export-type: file
-          file-output-path: /myschoolhr-runtime-shared.env
+          file-output-path: /atunse-runtime-shared.env
 
       - name: Normalize Infisical runtime exports
         env:
@@ -825,29 +825,29 @@ jobs:
 
           workspace = os.environ["GITHUB_WORKSPACE_PATH"]
           normalize_file(
-              f"{workspace}/myschoolhr-runtime-service.env",
-              f"{workspace}/myschoolhr-runtime-service-normalized.env"
+              f"{workspace}/atunse-runtime-service.env",
+              f"{workspace}/atunse-runtime-service-normalized.env"
           )
-          shared_path = f"{workspace}/myschoolhr-runtime-shared.env"
+          shared_path = f"{workspace}/atunse-runtime-shared.env"
           if Path(shared_path).exists():
               normalize_file(
                   shared_path,
-                  f"{workspace}/myschoolhr-runtime-shared-normalized.env"
+                  f"{workspace}/atunse-runtime-shared-normalized.env"
               )
           print("Infisical exports normalized successfully")
           PY
 
       - name: Merge normalized runtime environments
         env:
-          RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
+          RUNTIME_ENV_FILE: ${{ github.workspace }}/atunse-runtime.env
           RUNTIME_ENV_ALLOWLIST: ${{ inputs.runtime_env_allowlist }}
         run: |
           set -Eeuo pipefail
           workspace="${GITHUB_WORKSPACE}"
-          service_file="${workspace}/myschoolhr-runtime-service-normalized.env"
-          shared_file="${workspace}/myschoolhr-runtime-shared-normalized.env"
-          original_service="${workspace}/myschoolhr-runtime-service.env"
-          original_shared="${workspace}/myschoolhr-runtime-shared.env"
+          service_file="${workspace}/atunse-runtime-service-normalized.env"
+          shared_file="${workspace}/atunse-runtime-shared-normalized.env"
+          original_service="${workspace}/atunse-runtime-service.env"
+          original_shared="${workspace}/atunse-runtime-shared.env"
 
           # Build merged file with deduplication (service-specific wins over shared)
           python3 - "$RUNTIME_ENV_FILE" "$service_file" "$shared_file" "$original_service" "$original_shared" "$RUNTIME_ENV_ALLOWLIST" <<'PY'
@@ -913,7 +913,7 @@ jobs:
 
       - name: Validate deployed runtime configuration
         env:
-          RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
+          RUNTIME_ENV_FILE: ${{ github.workspace }}/atunse-runtime.env
           EXPECTED_ENVIRONMENT: production
           SERVICE_NAME: ${{ inputs.service_name }}
         run: |
@@ -947,13 +947,13 @@ jobs:
               lowered = value.lower()
               if "localhost" in lowered or "127.0.0.1" in lowered or "::1" in lowered:
                   raise SystemExit(f"Runtime configuration value for {key} points at localhost.")
-              if key == "MYSCHOOLHR_ENVIRONMENT":
+              if key == "ENVIRONMENT":
                   environment = value
 
           if environment is not None and environment != expected:
-              raise SystemExit(f"Runtime configuration must set MYSCHOOLHR_ENVIRONMENT={expected}.")
-          if service_name != "myschoolhr-gateway" and environment is None:
-              raise SystemExit(f"Runtime configuration must set MYSCHOOLHR_ENVIRONMENT={expected}.")
+              raise SystemExit(f"Runtime configuration must set ENVIRONMENT={expected}.")
+          if service_name != "atunse-gateway" and environment is None:
+              raise SystemExit(f"Runtime configuration must set ENVIRONMENT={expected}.")
           PY
 
       - name: Authenticate to GCP via Workload Identity Federation (pull)
@@ -977,7 +977,7 @@ jobs:
           MIGRATION_COMMANDS: ${{ inputs.migration_commands }}
           ADDITIONAL_SWARM_SERVICES: ${{ inputs.additional_swarm_services }}
           IMAGE_REF: ${{ steps.image_ref.outputs.image_ref }}
-          RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
+          RUNTIME_ENV_FILE: ${{ github.workspace }}/atunse-runtime.env
           SERVICE_NAME: ${{ inputs.service_name }}
           RELEASE_COMMIT: ${{ needs.promote-and-scan.outputs.release_commit }}
         run: |
@@ -1005,7 +1005,7 @@ jobs:
             echo "::error::Invalid Swarm image variable '$IMAGE_VARIABLE'."
             exit 1
           }
-          [[ "$HEALTHCHECK_URL" =~ ^http://myschoolhr-[a-z0-9-]+:[0-9]{1,5}(/health|/_gateway/health|/_health/live)$ ]] || {
+          [[ "$HEALTHCHECK_URL" =~ ^http://atunse-[a-z0-9-]+:[0-9]{1,5}(/health|/_gateway/health|/_health/live)$ ]] || {
             echo "::error::Health check URL must name a service on the overlay: http://<service>:<port>/health (no service publishes a port)."
             exit 1
           }
@@ -1043,7 +1043,7 @@ jobs:
             echo "::error::Generated Swarm secret name '$SECRET_NAME' exceeds the allowed format."
             exit 1
           }
-          DOCKER_CONFIG_PATH="/tmp/myschoolhr-docker-config-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          DOCKER_CONFIG_PATH="/tmp/atunse-docker-config-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
           "${SSH[@]}" "mkdir -m 700 '$DOCKER_CONFIG_PATH'"
           case "$CLOUD_PROVIDER" in
@@ -1136,9 +1136,9 @@ jobs:
             # replicated-job to complete, and a failed job never completes.
             create_cmd=(docker service create --detach --mode replicated-job
               --name "$migrate_service"
-              --network myschoolhr-net
+              --network atunse-net
               --secret "source=$new_secret,target=runtime_env"
-              --env "MYSCHOOLHR_RUNTIME_ENV_FILE=/run/secrets/runtime_env"
+              --env "ATUNSE_RUNTIME_ENV_FILE=/run/secrets/runtime_env"
               --restart-condition none
               --with-registry-auth)
             [[ -z "$migrate_entrypoint" ]] || create_cmd+=(--entrypoint "$migrate_entrypoint")
@@ -1194,7 +1194,7 @@ jobs:
           }
           healthcheck_passed=false
           for attempt in {1..12}; do
-            if docker run --rm --network myschoolhr-net "$healthcheck_image" --fail --silent --show-error --max-time 10 "$healthcheck_url"; then
+            if docker run --rm --network atunse-net "$healthcheck_image" --fail --silent --show-error --max-time 10 "$healthcheck_url"; then
               healthcheck_passed=true
               break
             fi
@@ -1244,7 +1244,7 @@ jobs:
           MIGRATION_COMMANDS: ${{ inputs.migration_commands }}
           ADDITIONAL_SERVICE_COMMANDS: ${{ inputs.additional_service_commands }}
           IMAGE_REF: ${{ steps.image_ref.outputs.image_ref }}
-          RUNTIME_ENV_FILE: ${{ github.workspace }}/myschoolhr-runtime.env
+          RUNTIME_ENV_FILE: ${{ github.workspace }}/atunse-runtime.env
           SWARM_ENV_FILE: ${{ env.SWARM_PROD_ENV_FILE }}
           SWARM_DOCKER_NETWORK: ${{ env.SWARM_PROD_NETWORK }}
           HEALTHCHECK_IMAGE: ${{ env.HEALTHCHECK_IMAGE }}
@@ -1267,7 +1267,7 @@ jobs:
             echo "::error::Invalid Swarm runtime variable name."
             exit 1
           }
-          [[ "$HEALTHCHECK_URL" =~ ^http://myschoolhr-[a-z0-9-]+:[0-9]{1,5}(/health|/_gateway/health|/_health/live)$ ]] || {
+          [[ "$HEALTHCHECK_URL" =~ ^http://atunse-[a-z0-9-]+:[0-9]{1,5}(/health|/_gateway/health|/_health/live)$ ]] || {
             echo "::error::Health check URL must name a service on the private overlay."
             exit 1
           }
@@ -1326,7 +1326,7 @@ jobs:
             exit 1
           fi
 
-          workdir="$(mktemp -d "$RUNNER_TEMP/myschoolhr-ssm.XXXXXX")"
+          workdir="$(mktemp -d "$RUNNER_TEMP/atunse-ssm.XXXXXX")"
           object_key="deploy/${DEPLOY_ENVIRONMENT}/${GITHUB_REPOSITORY}/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/${GITHUB_SHA}"
           object_uploaded=false
           cleanup() {
@@ -1347,7 +1347,7 @@ jobs:
           trap cleanup EXIT
 
           repository_hash="$(printf '%s' "$GITHUB_REPOSITORY" | sha256sum | cut -c1-8)"
-          secret_name="myschoolhr-${DEPLOY_ENVIRONMENT}-${repository_hash}-${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          secret_name="atunse-${DEPLOY_ENVIRONMENT}-${repository_hash}-${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           [[ ${#secret_name} -le 64 ]] || {
             echo "::error::Generated Swarm secret name exceeds the 64-character limit."
             exit 1

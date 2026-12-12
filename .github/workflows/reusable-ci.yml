@@ -52,7 +52,7 @@ on:
       test_environment:
         required: false
         type: string
-        default: "development"
+        default: "test"
       infisical_path:
         required: false
         type: string
@@ -102,14 +102,19 @@ jobs:
       - name: Install Python test dependencies
         if: inputs.language == 'python' && vars.CI_SKIP_TESTS != 'true'
         run: |
-          python -m pip install -r requirements.txt
-          python -m pip install pytest
+          if [[ -f uv.lock ]]; then
+            python -m pip install uv
+            uv sync --locked
+          else
+            python -m pip install -r requirements.txt
+            python -m pip install pytest
+          fi
 
       - name: Install Python scanners
         if: inputs.language == 'python' && vars.CI_SKIP_LINT != 'true'
         run: |
           python -m pip install --upgrade pip
-          python -m pip install ruff bandit pip-audit
+          python -m pip install uv ruff bandit pip-audit
 
       - name: Validate Python test runner
         if: inputs.language == 'python' && vars.CI_SKIP_TESTS != 'true'
@@ -134,7 +139,7 @@ jobs:
           esac
 
       - name: Load dedicated Media CI R2 test configuration
-        if: inputs.service_name == 'myschoolhr-media-system' && vars.CI_SKIP_TESTS != 'true'
+        if: inputs.service_name == 'atunse-media' && vars.CI_SKIP_TESTS != 'true'
         uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785
         with:
           method: oidc
@@ -146,20 +151,6 @@ jobs:
           secret-path: /shared/ci/media-r2
           export-type: file
           file-output-path: ../../_temp/ci-media-r2.env
-
-      - name: Load Platform response-size test limits
-        if: inputs.service_name == 'myschoolhr-platform-system' && vars.CI_SKIP_TESTS != 'true'
-        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785
-        with:
-          method: oidc
-          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
-          oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
-          domain: ${{ vars.INFISICAL_DOMAIN }}
-          env-slug: ${{ inputs.ci_env_slug }}
-          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
-          secret-path: /shared/ci/platform-answer-limits
-          export-type: file
-          file-output-path: ../../_temp/ci-platform-limits.env
 
       - name: Set up Go
         if: inputs.language == 'go'
@@ -178,7 +169,7 @@ jobs:
         if: (inputs.language == 'python' || inputs.language == 'go') && vars.CI_SKIP_TESTS != 'true'
         env:
           DJANGO_SETTINGS_MODULE: ${{ inputs.test_settings_module }}
-          MYSCHOOLHR_ENVIRONMENT: ${{ inputs.test_environment }}
+          ENVIRONMENT: ${{ inputs.test_environment }}
           SERVICE_NAME: ${{ inputs.service_name }}
           TEST_SETTINGS_MODULE: ${{ inputs.test_settings_module }}
           TEST_LANGUAGE: ${{ inputs.language }}
@@ -214,20 +205,17 @@ jobs:
             fail "Refusing to overwrite an existing .env in the CI workspace."
           fi
 
-          needs_backing_services=true
+          needs_postgres=false
           case "$SERVICE_NAME" in
-            myschoolhr-gateway|myschoolhr-audit-forwarder) needs_backing_services=false ;;
+            atunse-media|atunse-platform|atunse-billing|atunse-control-plane) needs_postgres=true ;;
           esac
 
-          export REDIS_URL="redis://127.0.0.1:6379/0"
           export DATABASE_URL="postgresql://ci:ci@127.0.0.1:5432/ci_connection_disabled?sslmode=disable"
           export DATABASE_URL_OWNER="$DATABASE_URL"
-          if [[ "$needs_backing_services" == true ]]; then
+          if [[ "$needs_postgres" == true ]]; then
             RUN_SUFFIX="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
             POSTGRES_CONTAINER="ci-postgres-${RUN_SUFFIX}"
-            REDIS_CONTAINER="ci-redis-${RUN_SUFFIX}"
-            RABBITMQ_CONTAINER="ci-rabbitmq-${RUN_SUFFIX}"
-            export POSTGRES_USER=myschoolhr_test_admin
+            export POSTGRES_USER=atunse_ci
             export POSTGRES_PASSWORD
             POSTGRES_PASSWORD="$(openssl rand -hex 32)"
             docker run --detach --name "$POSTGRES_CONTAINER" \
@@ -238,26 +226,6 @@ jobs:
               --health-interval 2s --health-timeout 5s --health-retries 60 \
               postgres@sha256:d326bec58d3de8d239df60475941522342723934a2598ae59a0281f077681462
             CONTAINERS+=("$POSTGRES_CONTAINER")
-
-            docker run --detach --name "$REDIS_CONTAINER" \
-              --publish 6379:6379 \
-              --health-cmd "redis-cli ping" \
-              --health-interval 2s --health-timeout 2s --health-retries 60 \
-              redis@sha256:519f0189dfdee3bc0bad61fb265fe73d864b5c64020e6579ad48a45c49965635
-            CONTAINERS+=("$REDIS_CONTAINER")
-
-            export RABBITMQ_DEFAULT_USER="ci-${GITHUB_RUN_ID}"
-            export RABBITMQ_DEFAULT_PASS
-            RABBITMQ_DEFAULT_PASS="$(openssl rand -hex 32)"
-            docker run --detach --name "$RABBITMQ_CONTAINER" \
-              --publish 5672:5672 \
-              --env RABBITMQ_DEFAULT_USER \
-              --env RABBITMQ_DEFAULT_PASS \
-              --env RABBITMQ_DEFAULT_VHOST=/myschoolhr \
-              --health-cmd "rabbitmq-diagnostics -q ping" \
-              --health-interval 2s --health-timeout 5s --health-retries 60 \
-              rabbitmq@sha256:cbd461e05589e7393be5ffad2a7642c1a3686d46d8ab43e3a3027bee3b683923
-            CONTAINERS+=("$RABBITMQ_CONTAINER")
 
             wait_for_container() {
               local name="$1"
@@ -277,98 +245,44 @@ jobs:
               fail "Timed out waiting for test dependency $name to become healthy; last status: $status."
             }
             wait_for_container "$POSTGRES_CONTAINER"
-            wait_for_container "$REDIS_CONTAINER"
-            wait_for_container "$RABBITMQ_CONTAINER"
 
             docker exec --env PGPASSWORD="$POSTGRES_PASSWORD" "$POSTGRES_CONTAINER" \
               psql --username "$POSTGRES_USER" --dbname postgres --set ON_ERROR_STOP=1 \
-              --command "ALTER ROLE myschoolhr_test_admin NOSUPERUSER CREATEDB CREATEROLE BYPASSRLS; ALTER ROLE myschoolhr_test_admin SET createrole_self_grant = 'set,inherit';"
+              --command "ALTER ROLE atunse_ci NOSUPERUSER CREATEDB CREATEROLE BYPASSRLS;"
 
-            export MYSCHOOLHR_TEST_PG_ADMIN_DSN="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:5432/postgres?sslmode=disable&options=-c%20createrole_self_grant%3Dset%2Cinherit"
-            export MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL="amqp://${RABBITMQ_DEFAULT_USER}:${RABBITMQ_DEFAULT_PASS}@127.0.0.1:5672/%2Fmyschoolhr"
-            export MYSCHOOLHR_TEST_RABBITMQ_CONSUMER_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
-            export MYSCHOOLHR_TEST_RABBITMQ_CORE_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
-            export MYSCHOOLHR_TEST_RABBITMQ_MEDIA_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
-            export DATABASE_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:5432/myschoolhr_test_connection_disabled?sslmode=disable"
+            export ATUNSE_TEST_PG_ADMIN_DSN="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:5432/postgres?sslmode=disable"
+            export DATABASE_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:5432/atunse_ci?sslmode=disable"
             export DATABASE_URL_OWNER="$DATABASE_URL"
+            docker exec --env PGPASSWORD="$POSTGRES_PASSWORD" "$POSTGRES_CONTAINER" \
+              createdb --username "$POSTGRES_USER" atunse_ci
           fi
 
-          case "$SERVICE_NAME" in
-            myschoolhr-auth-system)
-              export DATABASE_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:5432/myschoolhr_auth_ci?sslmode=disable"
-              export AUTH_DB_APP_ROLE="$POSTGRES_USER"
-              export AUTH_RABBITMQ_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
-              ;;
-            myschoolhr-core-system)
-              export CORE_RABBITMQ_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
-              ;;
-            myschoolhr-platform-system)
-              export PLATFORM_RABBITMQ_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
-              ;;
-            myschoolhr-payment-system)
-              export PAYMENT_RABBITMQ_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
-              ;;
-            myschoolhr-notification-system)
-              export NOTIFICATION_RABBITMQ_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
-              ;;
-            myschoolhr-support-system)
-              export SUPPORT_RABBITMQ_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
-              ;;
-            myschoolhr-media-system)
-              export MEDIA_RABBITMQ_URL="$MYSCHOOLHR_TEST_RABBITMQ_PUBLISHER_URL"
-              ;;
-          esac
-
-          if [[ "$SERVICE_NAME" == myschoolhr-media-system ]]; then
+          if [[ "$SERVICE_NAME" == atunse-media ]]; then
             R2_ENV_FILE="$RUNNER_TEMP/ci-media-r2.env"
             CREATED_FILES+=("$R2_ENV_FILE")
             [[ -s "$R2_ENV_FILE" ]] || fail "The dedicated Infisical CI R2 config file is missing or empty."
             chmod 600 "$R2_ENV_FILE"
             CREATED_FILES+=("$GITHUB_WORKSPACE/.env")
             cp -- "$R2_ENV_FILE" "$GITHUB_WORKSPACE/.env"
-            for name in MEDIA_R2_ENDPOINT_URL MEDIA_R2_BUCKET_NAME MEDIA_R2_ACCESS_KEY_ID MEDIA_R2_SECRET_ACCESS_KEY; do
+            for name in R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET R2_ENDPOINT; do
               value="$(awk -F= -v key="$name" '$1 == key { count++; value = substr($0, index($0, "=") + 1) } END { if (count != 1 || value == "") exit 1; print value }' "$GITHUB_WORKSPACE/.env")" || fail "Dedicated CI R2 configuration must contain one non-empty $name."
             done
-            printf 'REDIS_URL=%s\n' "$REDIS_URL" >> "$GITHUB_WORKSPACE/.env"
-          elif [[ "$SERVICE_NAME" == myschoolhr-platform-system ]]; then
-            test -n "${PLATFORM_SCHOOL_LIST_MAX_PAGE:-}" || fail "PLATFORM_SCHOOL_LIST_MAX_PAGE is missing from Platform CI configuration."
-            CREATED_FILES+=("$GITHUB_WORKSPACE/.env")
-            printf 'REDIS_URL=%s\nPLATFORM_SCHOOL_LIST_MAX_PAGE=%s\n' "$REDIS_URL" "$PLATFORM_SCHOOL_LIST_MAX_PAGE" > "$GITHUB_WORKSPACE/.env"
-
-            WORKSPACE_PARENT="$(dirname "$GITHUB_WORKSPACE")"
-            source_file="$RUNNER_TEMP/ci-platform-limits.env"
-            CREATED_FILES+=("$source_file")
-            [[ -s "$source_file" ]] || fail "The dedicated Platform CI limits file is missing or empty."
-            for entry in "myschoolhr-core-system:CORE_UPSTREAM_MAX_BYTES" \
-              "myschoolhr-payment-system:PAYMENT_UPSTREAM_MAX_BYTES" \
-              "myschoolhr-notification-system:NOTIFICATION_UPSTREAM_MAX_BYTES"; do
-              IFS=: read -r service key <<< "$entry"
-              service_directory="$WORKSPACE_PARENT/$service"
-              if [[ -e "$service_directory/.env" ]]; then
-                fail "Refusing to overwrite existing test config at $service_directory/.env."
-              fi
-              mkdir -p -- "$service_directory"
-              CREATED_DIRS+=("$service_directory")
-              value="$(awk -F= -v key="$key" '$1 == key { count++; value = substr($0, index($0, "=") + 1) } END { if (count != 1) exit 1; print value }' "$source_file")" || fail "Could not read exactly one $key from the dedicated Platform CI limits."
-              [[ "$value" =~ ^[1-9][0-9]*$ ]] || fail "$key must be a positive integer in the dedicated Platform CI limits."
-              printf '%s=%s\n' "$key" "$value" > "$service_directory/.env"
-              CREATED_FILES+=("$service_directory/.env")
-            done
-          elif [[ "$SERVICE_NAME" == myschoolhr-core-system ]]; then
-            test -n "${CORE_MODULE_ENTITLEMENTS:-}" || fail "CORE_MODULE_ENTITLEMENTS is missing from Core CI configuration."
-            CREATED_FILES+=("$GITHUB_WORKSPACE/.env")
-            printf 'REDIS_URL=%s\nCORE_MODULE_ENTITLEMENTS=%s\n' "$REDIS_URL" "$CORE_MODULE_ENTITLEMENTS" > "$GITHUB_WORKSPACE/.env"
-          elif [[ "$SERVICE_NAME" != myschoolhr-auth-system ]]; then
-            CREATED_FILES+=("$GITHUB_WORKSPACE/.env")
-            printf 'REDIS_URL=%s\n' "$REDIS_URL" > "$GITHUB_WORKSPACE/.env"
           fi
 
           if [[ "$TEST_LANGUAGE" == go ]]; then
             go test -race ./...
           elif [[ "$TEST_LANGUAGE" == python && "$TEST_RUNNER" == django ]]; then
-            python -m manage test
+            if [[ -f uv.lock ]]; then
+              uv run --locked python -m manage test
+            else
+              python -m manage test
+            fi
           elif [[ "$TEST_LANGUAGE" == python && "$TEST_RUNNER" == pytest ]]; then
-            python -m pytest -q
+            if [[ -f uv.lock ]]; then
+              uv run --locked python -m pytest -q
+            else
+              python -m pytest -q
+            fi
           else
             echo "::error::Unsupported test configuration: language '$TEST_LANGUAGE', runner '$TEST_RUNNER'."
             exit 1
@@ -378,14 +292,18 @@ jobs:
         if: inputs.language == 'python' && vars.CI_SKIP_LINT != 'true'
         run: |
           ruff check .
-          # "migrations" covers Django-style repos; "alembic" covers the
-          # FastAPI+SQLAlchemy repos (store-management, ai-builder,
-          # media-system), whose migration directory is actually named
-          # "alembic" - real gap, found 2026-10-26 while checking this
-          # workflow against a real FastAPI repo (auto-generated migration
-          # files were never actually excluded before this).
           bandit -r . -x tests,migrations,alembic -ll
-          pip-audit --strict -r requirements.txt
+          if [[ -f uv.lock ]]; then
+            requirements_file="$(mktemp)"
+            trap 'rm -f -- "$requirements_file"' EXIT
+            uv export --locked --format requirements-txt --output-file "$requirements_file"
+            pip-audit --strict -r "$requirements_file"
+          elif [[ -f requirements.txt ]]; then
+            pip-audit --strict -r requirements.txt
+          else
+            echo "::error::Python CI requires uv.lock or requirements.txt for dependency auditing."
+            exit 1
+          fi
 
       - name: Lint and scan Go
         if: inputs.language == 'go' && vars.CI_SKIP_LINT != 'true'
@@ -405,27 +323,12 @@ jobs:
           corepack enable
           pnpm install --frozen-lockfile
 
-      - name: Lint Portal
-        if: inputs.service_name == 'myschoolhr-portal'
+      - name: Lint Next.js app
+        if: inputs.service_name == 'atunse-app' || inputs.service_name == 'atunse-admin' || inputs.service_name == 'atunse-web'
         run: corepack pnpm run lint
-
-      - name: Typecheck Portal
-        if: inputs.service_name == 'myschoolhr-portal'
-        run: corepack pnpm run typecheck
-
-      - name: Test Portal
-        if: inputs.service_name == 'myschoolhr-portal'
-        continue-on-error: true
-        run: corepack pnpm run test
-
-      - name: Check Portal formatting
-        if: inputs.service_name == 'myschoolhr-portal'
-        continue-on-error: true
-        run: corepack pnpm run format:check
 
       - name: Build Node
         if: inputs.language == 'node'
-        continue-on-error: ${{ inputs.service_name == 'myschoolhr-portal' }}
         run: |
           pnpm run build
 
@@ -520,7 +423,7 @@ jobs:
         with:
           context: .
           load: true
-          tags: myschoolhr-ci/${{ inputs.service_name }}:${{ github.sha }}
+          tags: atunse-ci/${{ inputs.service_name }}:${{ github.sha }}
           cache-from: type=gha
 
       - name: Scan built image
@@ -529,7 +432,7 @@ jobs:
         with:
           version: v${{ env.TRIVY_VERSION }}
           skip-setup-trivy: true
-          image-ref: myschoolhr-ci/${{ inputs.service_name }}:${{ github.sha }}
+          image-ref: atunse-ci/${{ inputs.service_name }}:${{ github.sha }}
           format: table
           severity: CRITICAL,HIGH
           ignore-unfixed: true
