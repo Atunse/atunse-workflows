@@ -49,6 +49,11 @@ on:
         required: false
         type: string
         default: pytest
+      skip_integration_tests:
+        required: false
+        type: boolean
+        default: false
+        description: Pass '-m "not integration"' to pytest for python/pytest services whose integration tests need services CI does not provide.
       test_environment:
         required: false
         type: string
@@ -174,6 +179,7 @@ jobs:
           TEST_SETTINGS_MODULE: ${{ inputs.test_settings_module }}
           TEST_LANGUAGE: ${{ inputs.language }}
           TEST_RUNNER: ${{ inputs.test_runner }}
+          SKIP_INTEGRATION_TESTS: ${{ inputs.skip_integration_tests }}
         run: |
           set -Eeuo pipefail
           umask 077
@@ -278,10 +284,14 @@ jobs:
               python -m manage test
             fi
           elif [[ "$TEST_LANGUAGE" == python && "$TEST_RUNNER" == pytest ]]; then
+            pytest_args=(-q)
+            if [[ "$SKIP_INTEGRATION_TESTS" == true ]]; then
+              pytest_args+=(-m "not integration")
+            fi
             if [[ -f uv.lock ]]; then
-              uv run --locked python -m pytest -q
+              uv run --locked python -m pytest "${pytest_args[@]}"
             else
-              python -m pytest -q
+              python -m pytest "${pytest_args[@]}"
             fi
           else
             echo "::error::Unsupported test configuration: language '$TEST_LANGUAGE', runner '$TEST_RUNNER'."
