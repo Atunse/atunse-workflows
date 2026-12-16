@@ -1,0 +1,450 @@
+# CI_SKIP_LINT (2026-10-26, owner's explicit request): set this GitHub
+# Actions variable to the exact string "true" on a calling repo to skip the
+# static-analysis/security-scan steps (ruff+bandit+pip-audit for python,
+# go vet+govulncheck for go, pnpm audit for node) without affecting tests
+# (unless CI_SKIP_TESTS is also true) or the Docker build + Trivy scan.
+# Meant as a temporary unblock for a repo with a large,
+# pre-existing lint/dependency backlog, not a permanent bypass - unset it
+# (or set "false") once that repo's backlog is actually addressed. Missing,
+# empty, and any value other than "true" keep these checks enabled.
+#
+# CI_SKIP_SCAN (2026-10-26, owner's explicit request): set this GitHub
+# Actions variable to the exact string "true" to skip both Trivy steps (filesystem scan +
+# built-image scan). The pinned Trivy release is installed from its official
+# archive and checksum manifest before scanning. The Docker build itself still
+# always runs either way. Missing, empty, and any value other than "true" keep
+# both scans enabled.
+#
+# CI_SKIP_TESTS: set this GitHub Actions variable to the exact string "true"
+# to skip backend test commands and their temporary PostgreSQL, Redis, and
+# RabbitMQ containers. Lint, builds, and scans remain independent.
+name: Reusable CI Pipeline
+
+on:
+  workflow_call:
+    inputs:
+      service_name:
+        required: true
+        type: string
+      language:
+        required: true
+        type: string
+      python_version:
+        required: false
+        type: string
+        default: "3.13"
+      node_version:
+        required: false
+        type: string
+        default: "22"
+      validate_container:
+        required: false
+        type: boolean
+        default: true
+      test_settings_module:
+        required: false
+        type: string
+        default: ""
+      test_runner:
+        required: false
+        type: string
+        default: pytest
+      skip_integration_tests:
+        required: false
+        type: boolean
+        default: false
+        description: Pass '-m "not integration"' to pytest for python/pytest services whose integration tests need services CI does not provide.
+      test_environment:
+        required: false
+        type: string
+        default: "test"
+      infisical_path:
+        required: false
+        type: string
+        default: ""
+      ci_env_slug:
+        required: false
+        type: string
+        default: "dev"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  ci:
+    name: ${{ inputs.service_name }} CI
+    runs-on: ubuntu-latest
+    env:
+      TRIVY_VERSION: 0.76.1
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Load non-secret service config from Infisical
+        if: inputs.infisical_path != ''
+        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          domain: ${{ vars.INFISICAL_DOMAIN }}
+          env-slug: ${{ inputs.ci_env_slug }}
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          secret-path: ${{ inputs.infisical_path }}
+          export-type: env
+
+      - name: Set up Python
+        if: inputs.language == 'python' && (vars.CI_SKIP_TESTS != 'true' || vars.CI_SKIP_LINT != 'true')
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ inputs.python_version }}
+          cache: pip
+
+      - name: Install Python test dependencies
+        if: inputs.language == 'python' && vars.CI_SKIP_TESTS != 'true'
+        run: |
+          if [[ -f uv.lock ]]; then
+            python -m pip install uv
+            uv sync --locked
+          else
+            python -m pip install -r requirements.txt
+            python -m pip install pytest
+          fi
+
+      - name: Install Python scanners
+        if: inputs.language == 'python' && vars.CI_SKIP_LINT != 'true'
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install uv ruff bandit pip-audit
+
+      - name: Validate Python test runner
+        if: inputs.language == 'python' && vars.CI_SKIP_TESTS != 'true'
+        env:
+          TEST_RUNNER: ${{ inputs.test_runner }}
+          TEST_SETTINGS_MODULE: ${{ inputs.test_settings_module }}
+        run: |
+          set -Eeuo pipefail
+          case "$TEST_RUNNER" in
+            django)
+              if [[ -z "$TEST_SETTINGS_MODULE" ]]; then
+                echo "::error::test_runner=django requires test_settings_module."
+                exit 1
+              fi
+              ;;
+            pytest)
+              ;;
+            *)
+              echo "::error::Unsupported Python test_runner '$TEST_RUNNER'. Use django or pytest."
+              exit 1
+              ;;
+          esac
+
+      - name: Load dedicated Media CI R2 test configuration
+        if: inputs.service_name == 'atunse-media' && vars.CI_SKIP_TESTS != 'true'
+        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          domain: ${{ vars.INFISICAL_DOMAIN }}
+          env-slug: ${{ inputs.ci_env_slug }}
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          secret-path: /shared/ci/media-r2
+          export-type: file
+          file-output-path: ../../_temp/ci-media-r2.env
+
+      - name: Set up Go
+        if: inputs.language == 'go'
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify Go modules
+        if: inputs.language == 'go'
+        run: |
+          go mod download
+          go mod verify
+
+      - name: Test Python and Go
+        if: (inputs.language == 'python' || inputs.language == 'go') && vars.CI_SKIP_TESTS != 'true'
+        env:
+          DJANGO_SETTINGS_MODULE: ${{ inputs.test_settings_module }}
+          ENVIRONMENT: ${{ inputs.test_environment }}
+          SERVICE_NAME: ${{ inputs.service_name }}
+          TEST_SETTINGS_MODULE: ${{ inputs.test_settings_module }}
+          TEST_LANGUAGE: ${{ inputs.language }}
+          TEST_RUNNER: ${{ inputs.test_runner }}
+          SKIP_INTEGRATION_TESTS: ${{ inputs.skip_integration_tests }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+
+          CONTAINERS=()
+          CREATED_FILES=()
+          CREATED_DIRS=()
+          cleanup() {
+            local cleanup_status=0
+            if ((${#CREATED_FILES[@]})); then
+              rm -f -- "${CREATED_FILES[@]}" || cleanup_status=$?
+            fi
+            if ((${#CONTAINERS[@]})); then
+              docker rm -f "${CONTAINERS[@]}" >/dev/null || cleanup_status=$?
+            fi
+            if ((${#CREATED_DIRS[@]})); then
+              rmdir --ignore-fail-on-non-empty -- "${CREATED_DIRS[@]}" || cleanup_status=$?
+            fi
+            return "$cleanup_status"
+          }
+          trap cleanup EXIT
+
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+
+          if [[ -e "$GITHUB_WORKSPACE/.env" ]]; then
+            fail "Refusing to overwrite an existing .env in the CI workspace."
+          fi
+
+          needs_postgres=false
+          case "$SERVICE_NAME" in
+            atunse-media|atunse-platform|atunse-billing|atunse-control-plane) needs_postgres=true ;;
+          esac
+
+          export DATABASE_URL="postgresql://ci:ci@127.0.0.1:5432/ci_connection_disabled?sslmode=disable"
+          export DATABASE_URL_OWNER="$DATABASE_URL"
+          if [[ "$needs_postgres" == true ]]; then
+            RUN_SUFFIX="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            POSTGRES_CONTAINER="ci-postgres-${RUN_SUFFIX}"
+            export POSTGRES_USER=atunse_ci
+            export POSTGRES_PASSWORD
+            POSTGRES_PASSWORD="$(openssl rand -hex 32)"
+            docker run --detach --name "$POSTGRES_CONTAINER" \
+              --publish 5432:5432 \
+              --env POSTGRES_USER \
+              --env POSTGRES_PASSWORD \
+              --health-cmd "pg_isready -U $POSTGRES_USER -d postgres" \
+              --health-interval 2s --health-timeout 5s --health-retries 60 \
+              postgres@sha256:d326bec58d3de8d239df60475941522342723934a2598ae59a0281f077681462
+            CONTAINERS+=("$POSTGRES_CONTAINER")
+
+            wait_for_container() {
+              local name="$1"
+              local status="starting"
+              for attempt in $(seq 1 60); do
+                status="$(docker inspect --format '{{.State.Health.Status}}' "$name")"
+                if [[ "$status" == healthy ]]; then
+                  return 0
+                fi
+                if [[ "$status" == unhealthy ]]; then
+                  docker logs "$name"
+                  fail "Test dependency $name became unhealthy."
+                fi
+                sleep 2
+              done
+              docker logs "$name"
+              fail "Timed out waiting for test dependency $name to become healthy; last status: $status."
+            }
+            wait_for_container "$POSTGRES_CONTAINER"
+
+            docker exec --env PGPASSWORD="$POSTGRES_PASSWORD" "$POSTGRES_CONTAINER" \
+              psql --username "$POSTGRES_USER" --dbname postgres --set ON_ERROR_STOP=1 \
+              --command "ALTER ROLE atunse_ci NOSUPERUSER CREATEDB CREATEROLE BYPASSRLS;"
+
+            export ATUNSE_TEST_PG_ADMIN_DSN="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:5432/postgres?sslmode=disable"
+            export DATABASE_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:5432/atunse_ci?sslmode=disable"
+            export DATABASE_URL_OWNER="$DATABASE_URL"
+            docker exec --env PGPASSWORD="$POSTGRES_PASSWORD" "$POSTGRES_CONTAINER" \
+              createdb --username "$POSTGRES_USER" atunse_ci
+          fi
+
+          if [[ "$SERVICE_NAME" == atunse-media ]]; then
+            R2_ENV_FILE="$RUNNER_TEMP/ci-media-r2.env"
+            CREATED_FILES+=("$R2_ENV_FILE")
+            [[ -s "$R2_ENV_FILE" ]] || fail "The dedicated Infisical CI R2 config file is missing or empty."
+            chmod 600 "$R2_ENV_FILE"
+            CREATED_FILES+=("$GITHUB_WORKSPACE/.env")
+            cp -- "$R2_ENV_FILE" "$GITHUB_WORKSPACE/.env"
+            for name in R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET R2_ENDPOINT; do
+              value="$(awk -F= -v key="$name" '$1 == key { count++; value = substr($0, index($0, "=") + 1) } END { if (count != 1 || value == "") exit 1; print value }' "$GITHUB_WORKSPACE/.env")" || fail "Dedicated CI R2 configuration must contain one non-empty $name."
+            done
+          fi
+
+          if [[ "$TEST_LANGUAGE" == go ]]; then
+            go test -race ./...
+          elif [[ "$TEST_LANGUAGE" == python && "$TEST_RUNNER" == django ]]; then
+            if [[ -f uv.lock ]]; then
+              uv run --locked python -m manage test
+            else
+              python -m manage test
+            fi
+          elif [[ "$TEST_LANGUAGE" == python && "$TEST_RUNNER" == pytest ]]; then
+            pytest_args=(-q)
+            if [[ "$SKIP_INTEGRATION_TESTS" == true ]]; then
+              pytest_args+=(-m "not integration")
+            fi
+            if [[ -f uv.lock ]]; then
+              uv run --locked python -m pytest "${pytest_args[@]}"
+            else
+              python -m pytest "${pytest_args[@]}"
+            fi
+          else
+            echo "::error::Unsupported test configuration: language '$TEST_LANGUAGE', runner '$TEST_RUNNER'."
+            exit 1
+          fi
+
+      - name: Lint and scan Python
+        if: inputs.language == 'python' && vars.CI_SKIP_LINT != 'true'
+        run: |
+          ruff check .
+          bandit -r . -x tests,migrations,alembic -ll
+          if [[ -f uv.lock ]]; then
+            requirements_file="$(mktemp)"
+            trap 'rm -f -- "$requirements_file"' EXIT
+            uv export --locked --format requirements-txt --output-file "$requirements_file"
+            pip-audit --strict -r "$requirements_file"
+          elif [[ -f requirements.txt ]]; then
+            pip-audit --strict -r requirements.txt
+          else
+            echo "::error::Python CI requires uv.lock or requirements.txt for dependency auditing."
+            exit 1
+          fi
+
+      - name: Lint and scan Go
+        if: inputs.language == 'go' && vars.CI_SKIP_LINT != 'true'
+        run: |
+          go vet ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+
+      - name: Set up Node.js
+        if: inputs.language == 'node'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Install Node dependencies
+        if: inputs.language == 'node'
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+
+      - name: Lint Next.js app
+        if: inputs.service_name == 'atunse-app' || inputs.service_name == 'atunse-admin' || inputs.service_name == 'atunse-web'
+        run: corepack pnpm run lint
+
+      - name: Build Node
+        if: inputs.language == 'node'
+        run: |
+          pnpm run build
+
+      - name: Audit Node
+        if: inputs.language == 'node' && vars.CI_SKIP_LINT != 'true'
+        run: |
+          pnpm audit --audit-level high
+
+      - name: Reject unsupported language
+        if: inputs.language != 'python' && inputs.language != 'go' && inputs.language != 'node'
+        run: |
+          echo "::error::Unsupported CI language '${{ inputs.language }}'. Use python, go, or node."
+          exit 1
+
+      - name: Install Trivy from the verified release archive
+        if: vars.CI_SKIP_SCAN != 'true'
+        env:
+          TRIVY_VERSION: ${{ env.TRIVY_VERSION }}
+        run: |
+          set -Eeuo pipefail
+          case "$(uname -s):$(uname -m)" in
+            Linux:x86_64) archive_arch="64bit" ;;
+            Linux:aarch64) archive_arch="ARM64" ;;
+            *)
+              echo "::error::Unsupported runner platform for the pinned Trivy release: $(uname -s)/$(uname -m)."
+              exit 1
+              ;;
+          esac
+
+          archive_name="trivy_${TRIVY_VERSION}_Linux-${archive_arch}.tar.gz"
+          release_url="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
+          workdir="$(mktemp -d)"
+          cleanup() {
+            status=$?
+            trap - EXIT
+            if ! rm -rf -- "$workdir"; then
+              echo "::error::Could not remove the temporary Trivy installer directory."
+              status=1
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          curl --fail --show-error --location --retry 3 --retry-all-errors \
+            --connect-timeout 20 --max-time 180 \
+            --output "$workdir/$archive_name" "$release_url/$archive_name"
+          curl --fail --show-error --location --retry 3 --retry-all-errors \
+            --connect-timeout 20 --max-time 60 \
+            --output "$workdir/checksums.txt" "$release_url/trivy_${TRIVY_VERSION}_checksums.txt"
+
+          mapfile -t checksums < <(awk -v asset="$archive_name" '$2 == asset || $2 == "*" asset { print $1 }' "$workdir/checksums.txt")
+          (( ${#checksums[@]} == 1 )) || {
+            echo "::error::Could not find exactly one checksum for $archive_name in the official Trivy release manifest."
+            exit 1
+          }
+          [[ "${checksums[0]}" =~ ^[a-f0-9]{64}$ ]] || {
+            echo "::error::The official Trivy release manifest contains an invalid checksum for $archive_name."
+            exit 1
+          }
+          printf '%s  %s\n' "${checksums[0]}" "$workdir/$archive_name" | sha256sum --check --status || {
+            echo "::error::The downloaded Trivy archive failed checksum verification."
+            exit 1
+          }
+
+          tar -xzf "$workdir/$archive_name" -C "$workdir" trivy
+          install_dir="$RUNNER_TEMP/trivy-bin"
+          install -d "$install_dir"
+          install -m 0755 "$workdir/trivy" "$install_dir/trivy"
+          echo "$install_dir" >> "$GITHUB_PATH"
+          "$install_dir/trivy" --version
+
+      - name: Scan source, dependencies, and Docker configuration
+        if: vars.CI_SKIP_SCAN != 'true'
+        uses: aquasecurity/trivy-action@76071ef0d7ec797419534a183b498b4d6366cf37 # v0.31.0
+        with:
+          version: v${{ env.TRIVY_VERSION }}
+          skip-setup-trivy: true
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+          cache: true
+
+      - name: Set up Docker Buildx
+        if: inputs.validate_container
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build image for validation
+        if: inputs.validate_container
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          load: true
+          tags: atunse-ci/${{ inputs.service_name }}:${{ github.sha }}
+          cache-from: type=gha
+
+      - name: Scan built image
+        if: inputs.validate_container && vars.CI_SKIP_SCAN != 'true'
+        uses: aquasecurity/trivy-action@76071ef0d7ec797419534a183b498b4d6366cf37 # v0.31.0
+        with:
+          version: v${{ env.TRIVY_VERSION }}
+          skip-setup-trivy: true
+          image-ref: atunse-ci/${{ inputs.service_name }}:${{ github.sha }}
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+          cache: true

@@ -1,0 +1,11 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # SHA-pinned actions still update correctly here - Dependabot resolves
+    # the new release's commit SHA on its own and opens a PR updating both
+    # the SHA and the trailing version comment together.
+    commit-message:
+      prefix: "ci"

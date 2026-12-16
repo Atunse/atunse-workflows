@@ -1,0 +1,83 @@
+name: Cut Release Branch
+
+on:
+  workflow_call:
+    inputs:
+      release_version:
+        required: true
+        type: string
+      release_commit:
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  cut-release-branch:
+    if: github.ref == 'refs/heads/staging'
+    name: Create release branch from staging
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Validate release version and staging revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+          SOURCE_REF: ${{ github.ref }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::Release version '$RELEASE_VERSION' must use MAJOR.MINOR.PATCH."
+            exit 1
+          }
+          [[ "$SOURCE_REF" == "refs/heads/staging" ]] || {
+            echo "::error::Release branches can only be cut from the staging branch."
+            exit 1
+          }
+          [[ "$RELEASE_COMMIT" =~ ^[a-f0-9]{40,64}$ ]] || {
+            echo "::error::Release commit must be a full Git commit SHA."
+            exit 1
+          }
+          STAGING_RELATION="$(gh api "repos/$GITHUB_REPOSITORY/compare/$RELEASE_COMMIT...staging" --jq '.status')"
+          [[ "$STAGING_RELATION" == "ahead" || "$STAGING_RELATION" == "identical" ]] || {
+            echo "::error::Release commit $RELEASE_COMMIT is not reachable from the current staging branch."
+            exit 1
+          }
+          STAGING_RUN_IDS="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-staging.yml/runs?head_sha=$RELEASE_COMMIT&status=completed&per_page=100" --jq '.workflow_runs[] | select(.conclusion == "success") | .id')"
+          [[ -n "$STAGING_RUN_IDS" ]] || {
+            echo "::error::No successful deploy-staging.yml workflow run was found for commit $RELEASE_COMMIT. Wait for staging deployment to succeed, then retry."
+            exit 1
+          }
+          DEPLOYMENT_SUCCEEDED=false
+          while IFS= read -r RUN_ID; do
+            [[ "$RUN_ID" =~ ^[0-9]+$ ]] || {
+              echo "::error::GitHub returned an invalid staging workflow run ID."
+              exit 1
+            }
+            DEPLOYMENT_JOB_SUCCEEDED="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" \
+              --jq 'any(.jobs[]; (.name | test("Deploy .+ to staging")) and .conclusion == "success")')"
+            if [[ "$DEPLOYMENT_JOB_SUCCEEDED" == "true" ]]; then
+              DEPLOYMENT_SUCCEEDED=true
+              break
+            fi
+          done <<< "$STAGING_RUN_IDS"
+          [[ "$DEPLOYMENT_SUCCEEDED" == "true" ]] || {
+            echo "::error::No successful staging deployment job was found for commit $RELEASE_COMMIT. A skipped deployment does not qualify."
+            exit 1
+          }
+
+      - name: Create release branch at the staging commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+        run: |
+          set -Eeuo pipefail
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f "ref=refs/heads/release/$RELEASE_VERSION" \
+            -f "sha=$RELEASE_COMMIT"

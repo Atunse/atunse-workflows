@@ -1,0 +1,1416 @@
+name: Reusable Production Promotion
+
+on:
+  workflow_call:
+    inputs:
+      release_branch:
+        required: true
+        type: string
+      release_commit:
+        required: true
+        type: string
+      service_name:
+        required: true
+        type: string
+      swarm_service:
+        required: true
+        type: string
+      infisical_path:
+        required: true
+        type: string
+      shared_infisical_path:
+        required: false
+        type: string
+        default: ""
+        description: Shared Infisical path to export (e.g., /shared/security/internal). Leave empty if service has no shared secrets.
+      runtime_env_allowlist:
+        required: false
+        type: string
+        default: ""
+        description: Comma-separated list of allowed keys in the final runtime env file. Empty means allow all keys.
+      secret_variable:
+        required: true
+        type: string
+      image_variable:
+        required: true
+        type: string
+      healthcheck_url:
+        required: true
+        type: string
+      additional_swarm_services:
+        required: false
+        type: string
+        default: ""
+      migration_commands:
+        required: false
+        type: string
+        default: "[]"
+        description: 'JSON array of one-shot migration jobs run before the service update, e.g. [{"entrypoint":"/app/manage","args":["migrate"]}]'
+      additional_service_commands:
+        required: false
+        type: string
+        default: "{}"
+        description: 'JSON object mapping companion Swarm service names to their command argv, used only when the service does not exist yet (AWS path). The service is created by cloning the primary service spec.'
+    secrets:
+      INFRA_REPOSITORY_READ_TOKEN:
+        description: Read-only token for the private atunse-infra repository
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: atunse-production-${{ inputs.service_name }}
+  cancel-in-progress: false
+
+jobs:
+  check-production-infra:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.merged == true &&
+       github.base_ref == 'main' &&
+       startsWith(github.head_ref, 'release/')) ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == 'refs/heads/main')
+    name: Check whether production infrastructure is provisioned
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      infra_decision: ${{ steps.check.outputs.decision }}
+      gate_decision: ${{ steps.gate.outputs.decision }}
+    steps:
+      - name: Fetch production infra availability from Infisical
+        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          domain: ${{ vars.INFISICAL_DOMAIN }}
+          env-slug: prod
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          secret-path: /shared/infra
+          export-type: env
+
+      # GitHub vars hold non-secret workflow configuration such as Infisical
+      # OIDC bootstrap settings and the production manual gate. Values
+      # fetched from Infisical are masked runtime environment variables, not
+      # GitHub vars/secrets. Do not relay fetched values through job outputs
+      # or logs.
+      - name: Evaluate availability
+        id: check
+        run: |
+          set -Eeuo pipefail
+          if [[ "${PRODUCTION_INFRA_ENABLED:-}" == "true" ]]; then
+            echo "decision=deploy" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Production Swarm infrastructure is not currently provisioned (atunse-infra's production_worker_enabled is off) - skipping the production deployment for ${{ inputs.service_name }}."
+            echo "decision=skip" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Stopgap for GitHub's native Environment "Required reviewers" rule not
+      # being available on this plan for private repos (confirmed 2026-10-27
+      # - Rulesets show the same "upgrade to GitHub Team" block, and
+      # Environment protection rules are gated the same way). A running job
+      # cannot pause mid-execution for approval without that paid feature -
+      # the only real substitute is requiring a separate, deliberate trigger
+      # action instead of letting a merged release PR auto-deploy.
+      #
+      # Set PRODUCTION_MANUAL_GATE_REQUIRED=true on the production Environment
+      # while on this plan. The day Required Reviewers becomes available,
+      # flip it to "false" (or unset it) - merging a release PR goes back to
+      # deploying immediately.
+      - name: Evaluate manual confirmation gate
+        id: gate
+        run: |
+          set -Eeuo pipefail
+          if [[ "${{ github.event_name }}" == "pull_request" && "${{ vars.PRODUCTION_MANUAL_GATE_REQUIRED }}" == "true" ]]; then
+            echo "::notice::Production deploy gate: the merged release branch is held while PRODUCTION_MANUAL_GATE_REQUIRED=true. Run this workflow manually from main with release_branch and release_commit from the merged PR to confirm deployment of ${{ inputs.service_name }}."
+            echo "decision=hold" >> "$GITHUB_OUTPUT"
+          else
+            echo "decision=proceed" >> "$GITHUB_OUTPUT"
+          fi
+
+  promote-and-scan:
+    if: >-
+      ((github.event_name == 'pull_request' &&
+        github.event.pull_request.merged == true &&
+        github.base_ref == 'main' &&
+        startsWith(github.head_ref, 'release/')) ||
+       (github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/main')) &&
+      needs.check-production-infra.outputs.infra_decision == 'deploy' &&
+      needs.check-production-infra.outputs.gate_decision == 'proceed'
+    name: Promote and scan ${{ inputs.service_name }} for production
+    runs-on: ubuntu-latest
+    environment: production
+    needs: check-production-infra
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      # Only unmasked values may cross a job boundary: Infisical marks every
+      # /shared/infra export as a secret, and GitHub blanks any job output
+      # containing a masked substring. The registry path is rebuilt inside
+      # the deploy job instead (see "Resolve deployed image reference").
+      image_name: ${{ steps.image_inventory.outputs.image_name }}
+      image_digest: ${{ steps.image.outputs.digest }}
+      release_commit: ${{ steps.release.outputs.commit }}
+    steps:
+      - name: Check out release branch candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.release_commit }}
+          fetch-depth: 0
+
+      - name: Check out the private container image inventory
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: jamesadewara/atunse-infra
+          ref: main
+          token: ${{ secrets.INFRA_REPOSITORY_READ_TOKEN }}
+          path: .infra-image-inventory
+          sparse-checkout: |
+            terraform/container-image-inventory.json
+            terraform/scripts/resolve_container_image.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Resolve and validate canonical image name
+        id: image_inventory
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          SERVICE_NAME: ${{ inputs.service_name }}
+        run: |
+          set -Eeuo pipefail
+          python3 .infra-image-inventory/terraform/scripts/resolve_container_image.py \
+            --inventory .infra-image-inventory/terraform/container-image-inventory.json \
+            --repository "$GITHUB_REPOSITORY" \
+            --service-name "$SERVICE_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Validate release branch candidate
+        id: release
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_MERGED: ${{ github.event.pull_request.merged }}
+          EVENT_BASE_REF: ${{ github.base_ref }}
+          EVENT_HEAD_REF: ${{ github.head_ref }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RELEASE_BRANCH: ${{ inputs.release_branch }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$RELEASE_BRANCH" =~ ^release/[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::Release branch '$RELEASE_BRANCH' must use release/MAJOR.MINOR.PATCH."
+            exit 1
+          }
+          [[ "$RELEASE_COMMIT" =~ ^[a-f0-9]{40,64}$ ]] || {
+            echo "::error::Release branch commit must be a full Git commit SHA."
+            exit 1
+          }
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            [[ "$EVENT_MERGED" == "true" && "$EVENT_BASE_REF" == "main" ]] || {
+              echo "::error::Production promotion requires a merged PR targeting main."
+              exit 1
+            }
+            [[ "$EVENT_HEAD_REF" == "$RELEASE_BRANCH" && "$EVENT_HEAD_SHA" == "$RELEASE_COMMIT" ]] || {
+              echo "::error::Release branch and commit inputs do not match the merged PR source."
+              exit 1
+            }
+          else
+            git fetch --no-tags origin \
+              "refs/heads/${RELEASE_BRANCH}:refs/remotes/origin/${RELEASE_BRANCH}" \
+              "refs/heads/main:refs/remotes/origin/main"
+            BRANCH_SHA="$(git rev-parse "refs/remotes/origin/${RELEASE_BRANCH}")"
+            [[ "$BRANCH_SHA" == "$RELEASE_COMMIT" ]] || {
+              echo "::error::Release branch $RELEASE_BRANCH now points to $BRANCH_SHA, not the requested commit $RELEASE_COMMIT."
+              exit 1
+            }
+            git merge-base --is-ancestor "$RELEASE_COMMIT" refs/remotes/origin/main || {
+              echo "::error::The requested release commit has not been merged into main. Only run manual production promotion after the release PR is merged."
+              exit 1
+            }
+          fi
+          RELEASE_VERSION="${RELEASE_BRANCH#release/}"
+          echo "commit=$RELEASE_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "version=$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "image_tag=release-$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
+
+      # Shared deploy/Swarm values are maintained directly in Infisical.
+      # The action exports them as masked runtime environment variables;
+      # they are not added to GitHub's vars or secrets settings.
+      - name: Fetch shared deploy/swarm configuration from Infisical
+        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          domain: ${{ vars.INFISICAL_DOMAIN }}
+          env-slug: prod
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          secret-path: /shared/infra
+          recursive: true
+          export-type: env
+
+      - name: Validate deployment configuration
+        env:
+          INFISICAL_IDENTITY_ID: ${{ vars.INFISICAL_IDENTITY_ID }}
+          INFISICAL_OIDC_AUDIENCE: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          INFISICAL_PROJECT_SLUG: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          INFISICAL_DOMAIN: ${{ vars.INFISICAL_DOMAIN }}
+        run: |
+          set -Eeuo pipefail
+          CLOUD_PROVIDER="${CLOUD_PROVIDER:-}"
+          [[ "$CLOUD_PROVIDER" == "oci" || "$CLOUD_PROVIDER" == "gcp" || "$CLOUD_PROVIDER" == "aws" ]] || {
+            echo "::error::CLOUD_PROVIDER must be explicitly set to 'oci', 'gcp', or 'aws' in Infisical; got '$CLOUD_PROVIDER'."
+            exit 1
+          }
+          case "$CLOUD_PROVIDER" in
+            oci) registry_names=(OCI_REGISTRY OCI_NAMESPACE OCI_PUSH_USERNAME OCI_PUSH_AUTH_TOKEN OCI_PULL_USERNAME OCI_PULL_AUTH_TOKEN) ;;
+            gcp) registry_names=(GCP_REGISTRY GCP_PROJECT GCP_REPOSITORY GCP_WORKLOAD_IDENTITY_PROVIDER GCP_PUSH_SERVICE_ACCOUNT GCP_PULL_SERVICE_ACCOUNT) ;;
+            aws) registry_names=(AWS_REGION AWS_REGISTRY AWS_PUSH_ROLE_ARN AWS_DEPLOY_ROLE_ARN AWS_DEPLOYMENT_BUCKET AWS_DEPLOY_DOCUMENT_NAME SWARM_MANAGER_INSTANCE_ID) ;;
+          esac
+          if [[ "$CLOUD_PROVIDER" == "aws" ]]; then
+            for role_name in AWS_PUSH_ROLE_ARN AWS_DEPLOY_ROLE_ARN; do
+              if role_arn="$(printenv "$role_name")"; then
+                if [[ -n "$role_arn" && ! "$role_arn" =~ ^arn:aws(-[a-z0-9-]+)?:iam::[0-9]{12}:role/.+ ]]; then
+                  echo "::error::$role_name must be a full IAM role ARN (arn:aws:iam::<12-digit-account-id>:role/<role-name>), not a role name. Copy the corresponding Terraform output into Infisical."
+                  exit 1
+                fi
+              fi
+            done
+          fi
+          # Collects every missing name before failing, instead of stopping
+          # at the first one - matches the same fix in deploy-staging.yml
+          # (2026-10-27).
+          missing_names=()
+          for name in "${registry_names[@]}" \
+            INFISICAL_IDENTITY_ID \
+            INFISICAL_OIDC_AUDIENCE \
+            INFISICAL_PROJECT_SLUG INFISICAL_DOMAIN; do
+            if value="$(printenv "$name")" && [[ -n "$value" ]]; then
+              :
+            else
+              missing_names+=("$name")
+            fi
+          done
+          if [[ "$CLOUD_PROVIDER" != "aws" ]]; then
+            for name in SWARM_MANAGER_HOST SWARM_SSH_USER SWARM_SSH_PRIVATE_KEY SWARM_SSH_KNOWN_HOSTS; do
+              if value="$(printenv "$name")" && [[ -n "$value" ]]; then
+                :
+              else
+                missing_names+=("$name")
+              fi
+            done
+          fi
+          for name in SWARM_PROD_ENV_FILE SWARM_PROD_NETWORK; do
+            if value="$(printenv "$name")" && [[ -n "$value" ]]; then
+              :
+            else
+              missing_names+=("$name")
+            fi
+          done
+          if [[ "$CLOUD_PROVIDER" == "aws" ]]; then
+            if ! value="$(printenv HEALTHCHECK_IMAGE)" || [[ -z "$value" ]]; then
+              missing_names+=(HEALTHCHECK_IMAGE)
+            fi
+          fi
+          if ((${#missing_names[@]})); then
+            echo "::error::Required production environment secrets/variables not configured: ${missing_names[*]}"
+            exit 1
+          fi
+          case "$CLOUD_PROVIDER" in
+            aws)
+              [[ "$AWS_REGION" =~ ^[a-z]{2}(-gov)?-[a-z]+-[0-9]+$ ]] || {
+                echo "::error::AWS_REGION must be a valid AWS region name."
+                exit 1
+              }
+              [[ "$AWS_REGISTRY" =~ ^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+-[0-9]+\.amazonaws\.com$ ]] || {
+                echo "::error::AWS_REGISTRY must be the ECR registry hostname output by Terraform."
+                exit 1
+              }
+              [[ "$SWARM_MANAGER_INSTANCE_ID" =~ ^i-[0-9a-f]+$ ]] || {
+                echo "::error::SWARM_MANAGER_INSTANCE_ID must be an EC2 instance ID from Terraform."
+                exit 1
+              }
+              [[ "$AWS_DEPLOYMENT_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] || {
+                echo "::error::AWS_DEPLOYMENT_BUCKET must be the S3 bucket name output by Terraform."
+                exit 1
+              }
+              [[ "$AWS_DEPLOY_DOCUMENT_NAME" =~ ^[A-Za-z0-9_.-]{1,128}$ ]] || {
+                echo "::error::AWS_DEPLOY_DOCUMENT_NAME must be the restricted SSM document name output by Terraform."
+                exit 1
+              }
+              [[ "$HEALTHCHECK_IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9./:_-]*@sha256:[a-f0-9]{64}$ ]] || {
+                echo "::error::HEALTHCHECK_IMAGE in Infisical production must be an image reference pinned by sha256 digest."
+                exit 1
+              }
+              ;;
+            gcp)
+              [[ "$GCP_REGISTRY" =~ ^[a-z0-9-]+-docker\.pkg\.dev$ ]] || {
+                echo "::error::GCP_REGISTRY must be an Artifact Registry hostname such as us-central1-docker.pkg.dev."
+                exit 1
+              }
+              [[ "$GCP_PROJECT" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || {
+                echo "::error::GCP_PROJECT must be a valid Google Cloud project ID."
+                exit 1
+              }
+              [[ "$GCP_REPOSITORY" =~ ^[a-z][a-z0-9-]{0,62}$ ]] || {
+                echo "::error::GCP_REPOSITORY must be a valid Artifact Registry repository ID."
+                exit 1
+              }
+              [[ "$GCP_WORKLOAD_IDENTITY_PROVIDER" =~ ^projects/[0-9]+/locations/[a-z0-9-]+/workloadIdentityPools/[a-z0-9-]+/providers/[a-z0-9-]+$ ]] || {
+                echo "::error::GCP_WORKLOAD_IDENTITY_PROVIDER must be the full Workload Identity Provider resource name from Terraform."
+                exit 1
+              }
+              for service_account_name in GCP_PUSH_SERVICE_ACCOUNT GCP_PULL_SERVICE_ACCOUNT; do
+                service_account_email="$(printenv "$service_account_name")"
+                [[ "$service_account_email" =~ ^[^@[:space:]]+@[^@[:space:]]+\.iam\.gserviceaccount\.com$ ]] || {
+                  echo "::error::$service_account_name must be a full Google service account email ending in .iam.gserviceaccount.com."
+                  exit 1
+                }
+              done
+              ;;
+            oci)
+              [[ "$OCI_REGISTRY" =~ ^[A-Za-z0-9.-]+$ ]] || {
+                echo "::error::OCI_REGISTRY must be an OCIR registry hostname."
+                exit 1
+              }
+              [[ "$OCI_NAMESPACE" =~ ^[A-Za-z0-9._-]+$ ]] || {
+                echo "::error::OCI_NAMESPACE contains unsupported characters."
+                exit 1
+              }
+              OCI_USERNAME_PATTERN='^[A-Za-z0-9._/@+-]+$'
+              for username_name in OCI_PUSH_USERNAME OCI_PULL_USERNAME; do
+                username="$(printenv "$username_name")"
+                [[ "$username" =~ $OCI_USERNAME_PATTERN ]] || {
+                  echo "::error::$username_name contains unsupported characters."
+                  exit 1
+                }
+              done
+              ;;
+          esac
+          echo "cloud_provider=$CLOUD_PROVIDER" >> "$GITHUB_OUTPUT"
+        id: config
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Authenticate to GCP via Workload Identity Federation (push)
+        if: steps.config.outputs.cloud_provider == 'gcp'
+        id: gcp_auth_push
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.GCP_PUSH_SERVICE_ACCOUNT }}
+          token_format: access_token
+
+      - name: Authenticate to AWS via GitHub OIDC (push)
+        if: steps.config.outputs.cloud_provider == 'aws'
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ env.AWS_PUSH_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to the container registry
+        env:
+          CLOUD_PROVIDER: ${{ steps.config.outputs.cloud_provider }}
+          GCP_PUSH_ACCESS_TOKEN: ${{ steps.gcp_auth_push.outputs.access_token }}
+        run: |
+          set -euo pipefail
+          case "$CLOUD_PROVIDER" in
+            oci)
+              printf '%s' "$OCI_PUSH_AUTH_TOKEN" | docker login "$OCI_REGISTRY" \
+                --username "$OCI_PUSH_USERNAME" --password-stdin
+              ;;
+            gcp)
+              printf '%s' "$GCP_PUSH_ACCESS_TOKEN" | docker login "https://$GCP_REGISTRY" \
+                --username oauth2accesstoken --password-stdin
+              ;;
+            aws)
+              aws ecr get-login-password --region "$AWS_REGION" | docker login "$AWS_REGISTRY" \
+                --username AWS --password-stdin
+              ;;
+          esac
+
+      - name: Resolve and scan the staging-tested image digest
+        id: image
+        env:
+          CLOUD_PROVIDER: ${{ steps.config.outputs.cloud_provider }}
+          CANONICAL_IMAGE_NAME: ${{ steps.image_inventory.outputs.image_name }}
+          RELEASE_COMMIT: ${{ steps.release.outputs.commit }}
+          RELEASE_BRANCH: ${{ inputs.release_branch }}
+        run: |
+          set -euo pipefail
+          case "$CLOUD_PROVIDER" in
+            oci) IMAGE_NAME="${OCI_REGISTRY}/${OCI_NAMESPACE}/${CANONICAL_IMAGE_NAME}" ;;
+            gcp) IMAGE_NAME="${GCP_REGISTRY}/${GCP_PROJECT}/${GCP_REPOSITORY}/${CANONICAL_IMAGE_NAME}" ;;
+            # ECR's flat per-repo structure - see modules/aws_registry's own
+            # doc comment for why repository names aren't guessed.
+            aws) IMAGE_NAME="${AWS_REGISTRY}/${CANONICAL_IMAGE_NAME}" ;;
+          esac
+          STAGING_TAG="sha-${RELEASE_COMMIT}"
+          if ! docker buildx imagetools inspect "${IMAGE_NAME}:${STAGING_TAG}" \
+            --format '{{json .Manifest}}' > "$RUNNER_TEMP/staging-manifest.json"; then
+            echo "::error::Release branch ${RELEASE_BRANCH} points to commit ${RELEASE_COMMIT}, which staging never built. Confirm the branch was cut at the exact staging-deployed commit and that registry access is available."
+            exit 1
+          fi
+          DIGEST="$(jq -er '.digest' "$RUNNER_TEMP/staging-manifest.json")"
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || {
+            echo "::error::Could not resolve the immutable staging image digest for $STAGING_TAG."
+            exit 1
+          }
+          docker buildx imagetools inspect --raw "${IMAGE_NAME}@${DIGEST}" \
+            > "$RUNNER_TEMP/staging-image-manifest.json"
+          PLATFORM="$(jq -er '
+            [.manifests[]?
+              | select(.platform.os == "linux"
+                and (.platform.architecture == "amd64" or .platform.architecture == "arm64"))
+              | "\(.platform.os)/\(.platform.architecture)"]
+            | unique
+            | if length == 1 then .[0]
+              else error("Expected exactly one supported Linux platform in the staging image manifest")
+              end
+          ' "$RUNNER_TEMP/staging-image-manifest.json")" || {
+            echo "::error::Could not determine the staging image platform from its registry manifest."
+            exit 1
+          }
+          echo "name=$IMAGE_NAME" >> "$GITHUB_OUTPUT"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "platform=$PLATFORM" >> "$GITHUB_OUTPUT"
+
+      - name: Scan staging image before release promotion
+        # Same opt-out as reusable-ci.yml: CI_SKIP_SCAN=true skips this scan.
+        if: vars.CI_SKIP_SCAN != 'true'
+        env:
+          # Use the platform recorded in the staging image, not the runner's
+          # default architecture.
+          TRIVY_PLATFORM: ${{ steps.image.outputs.platform }}
+        uses: aquasecurity/trivy-action@76071ef0d7ec797419534a183b498b4d6366cf37 # v0.31.0
+        with:
+          version: v0.76.1
+          image-ref: ${{ steps.image.outputs.name }}@${{ steps.image.outputs.digest }}
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+          cache: true
+
+      - name: Add release image alias without rebuilding
+        env:
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          RELEASE_IMAGE_TAG: ${{ steps.release.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          if docker buildx imagetools inspect \
+            "${IMAGE_NAME}:${RELEASE_IMAGE_TAG}" \
+            --format '{{json .Manifest}}' > "$RUNNER_TEMP/release-manifest.json"; then
+            RELEASE_DIGEST="$(jq -er '.digest' "$RUNNER_TEMP/release-manifest.json")"
+            if [[ "$RELEASE_DIGEST" != "$IMAGE_DIGEST" ]]; then
+              echo "::error::Release tag ${RELEASE_IMAGE_TAG} already points to a different image digest. Refusing to overwrite it."
+              exit 1
+            fi
+            echo "Release tag already points to the staged image; reusing it."
+            exit 0
+          fi
+          docker buildx imagetools create \
+            --tag "${IMAGE_NAME}:${RELEASE_IMAGE_TAG}" \
+            --metadata-file "$RUNNER_TEMP/promotion-metadata.json" \
+            "${IMAGE_NAME}@${IMAGE_DIGEST}"
+          RELEASE_DIGEST="$(jq -er '."containerimage.descriptor".digest' "$RUNNER_TEMP/promotion-metadata.json")"
+          if [[ "$RELEASE_DIGEST" != "$IMAGE_DIGEST" ]]; then
+            echo "::error::Release image alias resolved to $RELEASE_DIGEST, not staged digest $IMAGE_DIGEST."
+            exit 1
+          fi
+
+  deploy:
+    if: >-
+      ((github.event_name == 'pull_request' &&
+        github.event.pull_request.merged == true &&
+        github.base_ref == 'main' &&
+        startsWith(github.head_ref, 'release/')) ||
+       (github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/main')) &&
+      needs.check-production-infra.outputs.infra_decision == 'deploy' &&
+      needs.check-production-infra.outputs.gate_decision == 'proceed' &&
+      needs.promote-and-scan.result == 'success'
+    name: Deploy ${{ inputs.service_name }} to production
+    runs-on: ubuntu-latest
+    environment: production
+    needs: [check-production-infra, promote-and-scan]
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # Shared deploy/Swarm values are maintained directly in Infisical.
+      # The action exports them as masked runtime environment variables;
+      # they are not added to GitHub's vars or secrets settings.
+      # This job re-fetches them because environment variables exported via
+      # $GITHUB_ENV do not carry over between jobs.
+      - name: Fetch shared deploy/swarm configuration from Infisical
+        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          domain: ${{ vars.INFISICAL_DOMAIN }}
+          env-slug: prod
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          secret-path: /shared/infra
+          recursive: true
+          export-type: env
+
+      - name: Validate deployment configuration
+        env:
+          INFISICAL_IDENTITY_ID: ${{ vars.INFISICAL_IDENTITY_ID }}
+          INFISICAL_OIDC_AUDIENCE: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          INFISICAL_PROJECT_SLUG: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          INFISICAL_DOMAIN: ${{ vars.INFISICAL_DOMAIN }}
+        run: |
+          set -Eeuo pipefail
+          CLOUD_PROVIDER="${CLOUD_PROVIDER:-}"
+          [[ "$CLOUD_PROVIDER" == "oci" || "$CLOUD_PROVIDER" == "gcp" || "$CLOUD_PROVIDER" == "aws" ]] || {
+            echo "::error::CLOUD_PROVIDER must be explicitly set to 'oci', 'gcp', or 'aws' in Infisical; got '$CLOUD_PROVIDER'."
+            exit 1
+          }
+          case "$CLOUD_PROVIDER" in
+            oci) registry_names=(OCI_REGISTRY OCI_NAMESPACE OCI_PUSH_USERNAME OCI_PUSH_AUTH_TOKEN OCI_PULL_USERNAME OCI_PULL_AUTH_TOKEN) ;;
+            gcp) registry_names=(GCP_REGISTRY GCP_PROJECT GCP_REPOSITORY GCP_WORKLOAD_IDENTITY_PROVIDER GCP_PUSH_SERVICE_ACCOUNT GCP_PULL_SERVICE_ACCOUNT) ;;
+            aws) registry_names=(AWS_REGION AWS_REGISTRY AWS_PUSH_ROLE_ARN AWS_DEPLOY_ROLE_ARN AWS_DEPLOYMENT_BUCKET AWS_DEPLOY_DOCUMENT_NAME SWARM_MANAGER_INSTANCE_ID) ;;
+          esac
+          if [[ "$CLOUD_PROVIDER" == "aws" ]]; then
+            for role_name in AWS_PUSH_ROLE_ARN AWS_DEPLOY_ROLE_ARN; do
+              if role_arn="$(printenv "$role_name")"; then
+                if [[ -n "$role_arn" && ! "$role_arn" =~ ^arn:aws(-[a-z0-9-]+)?:iam::[0-9]{12}:role/.+ ]]; then
+                  echo "::error::$role_name must be a full IAM role ARN (arn:aws:iam::<12-digit-account-id>:role/<role-name>), not a role name. Copy the corresponding Terraform output into Infisical."
+                  exit 1
+                fi
+              fi
+            done
+          fi
+          missing_names=()
+          for name in "${registry_names[@]}" \
+            INFISICAL_IDENTITY_ID \
+            INFISICAL_OIDC_AUDIENCE \
+            INFISICAL_PROJECT_SLUG INFISICAL_DOMAIN; do
+            if value="$(printenv "$name")" && [[ -n "$value" ]]; then
+              :
+            else
+              missing_names+=("$name")
+            fi
+          done
+          if [[ "$CLOUD_PROVIDER" != "aws" ]]; then
+            for name in SWARM_MANAGER_HOST SWARM_SSH_USER SWARM_SSH_PRIVATE_KEY SWARM_SSH_KNOWN_HOSTS; do
+              if value="$(printenv "$name")" && [[ -n "$value" ]]; then
+                :
+              else
+                missing_names+=("$name")
+              fi
+            done
+          fi
+          for name in SWARM_PROD_ENV_FILE SWARM_PROD_NETWORK; do
+            if value="$(printenv "$name")" && [[ -n "$value" ]]; then
+              :
+            else
+              missing_names+=("$name")
+            fi
+          done
+          if [[ "$CLOUD_PROVIDER" == "aws" ]]; then
+            if ! value="$(printenv HEALTHCHECK_IMAGE)" || [[ -z "$value" ]]; then
+              missing_names+=(HEALTHCHECK_IMAGE)
+            fi
+          fi
+          if ((${#missing_names[@]})); then
+            echo "::error::Required production environment secrets/variables not configured: ${missing_names[*]}"
+            exit 1
+          fi
+          case "$CLOUD_PROVIDER" in
+            aws)
+              [[ "$AWS_REGION" =~ ^[a-z]{2}(-gov)?-[a-z]+-[0-9]+$ ]] || {
+                echo "::error::AWS_REGION must be a valid AWS region name."
+                exit 1
+              }
+              [[ "$AWS_REGISTRY" =~ ^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+-[0-9]+\.amazonaws\.com$ ]] || {
+                echo "::error::AWS_REGISTRY must be the ECR registry hostname output by Terraform."
+                exit 1
+              }
+              [[ "$SWARM_MANAGER_INSTANCE_ID" =~ ^i-[0-9a-f]+$ ]] || {
+                echo "::error::SWARM_MANAGER_INSTANCE_ID must be an EC2 instance ID from Terraform."
+                exit 1
+              }
+              [[ "$AWS_DEPLOYMENT_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] || {
+                echo "::error::AWS_DEPLOYMENT_BUCKET must be the S3 bucket name output by Terraform."
+                exit 1
+              }
+              [[ "$AWS_DEPLOY_DOCUMENT_NAME" =~ ^[A-Za-z0-9_.-]{1,128}$ ]] || {
+                echo "::error::AWS_DEPLOY_DOCUMENT_NAME must be the restricted SSM document name output by Terraform."
+                exit 1
+              }
+              [[ "$HEALTHCHECK_IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9./:_-]*@sha256:[a-f0-9]{64}$ ]] || {
+                echo "::error::HEALTHCHECK_IMAGE in Infisical production must be an image reference pinned by sha256 digest."
+                exit 1
+              }
+              ;;
+            gcp)
+              [[ "$GCP_REGISTRY" =~ ^[a-z0-9-]+-docker\.pkg\.dev$ ]] || {
+                echo "::error::GCP_REGISTRY must be an Artifact Registry hostname such as us-central1-docker.pkg.dev."
+                exit 1
+              }
+              [[ "$GCP_PROJECT" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || {
+                echo "::error::GCP_PROJECT must be a valid Google Cloud project ID."
+                exit 1
+              }
+              [[ "$GCP_REPOSITORY" =~ ^[a-z][a-z0-9-]{0,62}$ ]] || {
+                echo "::error::GCP_REPOSITORY must be a valid Artifact Registry repository ID."
+                exit 1
+              }
+              [[ "$GCP_WORKLOAD_IDENTITY_PROVIDER" =~ ^projects/[0-9]+/locations/[a-z0-9-]+/workloadIdentityPools/[a-z0-9-]+/providers/[a-z0-9-]+$ ]] || {
+                echo "::error::GCP_WORKLOAD_IDENTITY_PROVIDER must be the full Workload Identity Provider resource name from Terraform."
+                exit 1
+              }
+              for service_account_name in GCP_PUSH_SERVICE_ACCOUNT GCP_PULL_SERVICE_ACCOUNT; do
+                service_account_email="$(printenv "$service_account_name")"
+                [[ "$service_account_email" =~ ^[^@[:space:]]+@[^@[:space:]]+\.iam\.gserviceaccount\.com$ ]] || {
+                  echo "::error::$service_account_name must be a full Google service account email ending in .iam.gserviceaccount.com."
+                  exit 1
+                }
+              done
+              ;;
+            oci)
+              [[ "$OCI_REGISTRY" =~ ^[A-Za-z0-9.-]+$ ]] || {
+                echo "::error::OCI_REGISTRY must be an OCIR registry hostname."
+                exit 1
+              }
+              [[ "$OCI_NAMESPACE" =~ ^[A-Za-z0-9._-]+$ ]] || {
+                echo "::error::OCI_NAMESPACE contains unsupported characters."
+                exit 1
+              }
+              OCI_USERNAME_PATTERN='^[A-Za-z0-9._/@+-]+$'
+              for username_name in OCI_PUSH_USERNAME OCI_PULL_USERNAME; do
+                username="$(printenv "$username_name")"
+                [[ "$username" =~ $OCI_USERNAME_PATTERN ]] || {
+                  echo "::error::$username_name contains unsupported characters."
+                  exit 1
+                }
+              done
+              ;;
+          esac
+          echo "cloud_provider=$CLOUD_PROVIDER" >> "$GITHUB_OUTPUT"
+        id: config
+
+      # GitHub blanks any job output containing a masked secret value, and a
+      # short Infisical secret can appear inside an image digest - which
+      # silently empties needs.promote-and-scan.outputs.image_digest and fails
+      # every deploy at the check below. Resolve the digest here instead,
+      # inside the same job, where step outputs are not subject to that
+      # blanking. The staging-tested image keeps its sha-<commit> tag in ECR
+      # after promotion adds the release-<version> alias.
+      - name: Authenticate to AWS for the image digest lookup
+        if: steps.config.outputs.cloud_provider == 'aws'
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ env.AWS_PUSH_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve deployed image digest from ECR
+        id: deployed_digest
+        if: steps.config.outputs.cloud_provider == 'aws'
+        env:
+          AWS_REGION: ${{ env.AWS_REGION }}
+          CANONICAL_IMAGE_NAME: ${{ needs.promote-and-scan.outputs.image_name }}
+          IMAGE_TAG: sha-${{ needs.promote-and-scan.outputs.release_commit }}
+        run: |
+          set -euo pipefail
+          image_digest="$(aws ecr list-images \
+            --region "$AWS_REGION" \
+            --repository-name "$CANONICAL_IMAGE_NAME" \
+            --filter tagStatus=TAGGED \
+            --query "imageIds[?imageTag=='${IMAGE_TAG}'].imageDigest | [0]" \
+            --output text)"
+          [[ "$image_digest" =~ ^sha256:[a-f0-9]{64}$ ]] || {
+            echo "::error::Could not resolve the deployed image digest for tag ${IMAGE_TAG}."
+            exit 1
+          }
+          echo "digest=$image_digest" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve deployed image reference
+        id: image_ref
+        env:
+          CLOUD_PROVIDER: ${{ steps.config.outputs.cloud_provider }}
+          CANONICAL_IMAGE_NAME: ${{ needs.promote-and-scan.outputs.image_name }}
+          IMAGE_DIGEST: ${{ steps.deployed_digest.outputs.digest || needs.promote-and-scan.outputs.image_digest }}
+        run: |
+          set -euo pipefail
+          case "$CLOUD_PROVIDER" in
+            oci) IMAGE_REF="${OCI_REGISTRY}/${OCI_NAMESPACE}/${CANONICAL_IMAGE_NAME}@${IMAGE_DIGEST}" ;;
+            gcp) IMAGE_REF="${GCP_REGISTRY}/${GCP_PROJECT}/${GCP_REPOSITORY}/${CANONICAL_IMAGE_NAME}@${IMAGE_DIGEST}" ;;
+            aws) IMAGE_REF="${AWS_REGISTRY}/${CANONICAL_IMAGE_NAME}@${IMAGE_DIGEST}" ;;
+          esac
+          [[ "$IMAGE_REF" =~ @sha256:[a-f0-9]{64}$ ]] || {
+            echo "::error::Resolved production image reference is not an immutable digest."
+            exit 1
+          }
+          echo "image_ref=$IMAGE_REF" >> "$GITHUB_OUTPUT"
+
+      # Service runtime values remain in Infisical and are written to a
+      # temporary file for deployment; they are never copied into GitHub
+      # vars or secrets settings.
+      - name: Fetch production configuration from Infisical using OIDC
+        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          domain: ${{ vars.INFISICAL_DOMAIN }}
+          # Hardcoded, matching deploy-staging.yml's "staging" - confirmed via
+          # atunse-infra's own infisical_environment_slug variable comment
+          # that this platform's real production Infisical environment slug
+          # is "prod", not "production" (2026-10-27). One less per-repo
+          # Environment variable to configure or get wrong.
+          env-slug: prod
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          secret-path: ${{ inputs.infisical_path }}
+          recursive: true
+          export-type: file
+          # Infisical writes this path beneath GITHUB_WORKSPACE without
+          # normalizing parent-directory segments.
+          file-output-path: /atunse-runtime-service.env
+
+      - name: Fetch shared production secrets from Infisical using OIDC
+        if: inputs.shared_infisical_path != ''
+        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          domain: ${{ vars.INFISICAL_DOMAIN }}
+          env-slug: prod
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          secret-path: ${{ inputs.shared_infisical_path }}
+          recursive: true
+          export-type: file
+          file-output-path: /atunse-runtime-shared.env
+
+      - name: Normalize Infisical runtime exports
+        env:
+          GITHUB_WORKSPACE_PATH: ${{ github.workspace }}
+        run: |
+          python3 <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          def normalize_file(input_path, output_path):
+              """Convert Infisical KEY='value' format to KEY=value format."""
+              content = Path(input_path).read_text(encoding="utf-8")
+              normalized = []
+              for line_number, line in enumerate(content.splitlines(), start=1):
+                  stripped = line.strip()
+                  if not stripped or stripped.startswith("#"):
+                      continue
+                  key, separator, value = stripped.partition("=")
+                  if not separator or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
+                      raise SystemExit(f"{input_path} line {line_number} is not KEY=VALUE.")
+                  value = value.strip()
+                  if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                      value = value[1:-1]
+                  # Empty values are legitimate (e.g. PORTAL_GATEWAY_URL must be "" in same_zone mode).
+                  # A secret missing from Infisical never appears in the export, so this check only
+                  # ever rejected deliberately-empty values; the app's own config validation is the gate.
+                  normalized.append(f"{key}={value}")
+              Path(output_path).write_text("\n".join(normalized) + "\n", encoding="utf-8")
+
+          workspace = os.environ["GITHUB_WORKSPACE_PATH"]
+          normalize_file(
+              f"{workspace}/atunse-runtime-service.env",
+              f"{workspace}/atunse-runtime-service-normalized.env"
+          )
+          shared_path = f"{workspace}/atunse-runtime-shared.env"
+          if Path(shared_path).exists():
+              normalize_file(
+                  shared_path,
+                  f"{workspace}/atunse-runtime-shared-normalized.env"
+              )
+          print("Infisical exports normalized successfully")
+          PY
+
+      - name: Merge normalized runtime environments
+        env:
+          RUNTIME_ENV_FILE: ${{ github.workspace }}/atunse-runtime.env
+          RUNTIME_ENV_ALLOWLIST: ${{ inputs.runtime_env_allowlist }}
+        run: |
+          set -Eeuo pipefail
+          workspace="${GITHUB_WORKSPACE}"
+          service_file="${workspace}/atunse-runtime-service-normalized.env"
+          shared_file="${workspace}/atunse-runtime-shared-normalized.env"
+          original_service="${workspace}/atunse-runtime-service.env"
+          original_shared="${workspace}/atunse-runtime-shared.env"
+
+          # Build merged file with deduplication (service-specific wins over shared)
+          python3 - "$RUNTIME_ENV_FILE" "$service_file" "$shared_file" "$original_service" "$original_shared" "$RUNTIME_ENV_ALLOWLIST" <<'PY'
+          import sys
+          from pathlib import Path
+
+          output_path = Path(sys.argv[1])
+          service_normalized = Path(sys.argv[2])
+          shared_normalized = Path(sys.argv[3])
+          service_original = Path(sys.argv[4])
+          shared_original = Path(sys.argv[5])
+          allowlist_raw = sys.argv[6].strip()
+
+          def read_keys(path):
+              """Return dict of KEY=VALUE pairs, first occurrence wins."""
+              result = {}
+              if not path.exists():
+                  return result
+              for line in path.read_text(encoding="utf-8").splitlines():
+                  stripped = line.strip()
+                  if not stripped or stripped.startswith("#"):
+                      continue
+                  key, sep, value = stripped.partition("=")
+                  if sep and key not in result:
+                      result[key] = value
+              return result
+
+          # Service-specific takes precedence
+          merged = {}
+          # First add shared (lower precedence)
+          for src in (shared_normalized, shared_original):
+              for k, v in read_keys(src).items():
+                  if k not in merged:
+                      merged[k] = v
+          # Then add service-specific (higher precedence, overrides shared)
+          for src in (service_normalized, service_original):
+              for k, v in read_keys(src).items():
+                  merged[k] = v
+
+          # Apply allowlist filter if provided
+          if allowlist_raw:
+              allowed = {k.strip() for k in allowlist_raw.split(",") if k.strip()}
+              dropped = set(merged) - allowed
+              if dropped:
+                  print(f"Filtered out {len(dropped)} keys not in allowlist: {', '.join(sorted(dropped))}")
+              merged = {k: v for k, v in merged.items() if k in allowed}
+
+          if not merged:
+              raise SystemExit("No runtime environment variables found after merge.")
+
+          output_path.write_text("".join(f"{k}={v}\n" for k, v in sorted(merged.items())), encoding="utf-8")
+          print(f"Merged {len(merged)} unique environment variables")
+          PY
+
+          # Cleanup temporary files
+          rm -f "$service_file" "$shared_file" "$original_service" "$original_shared"
+
+          # Ensure file exists and is readable
+          test -f "$RUNTIME_ENV_FILE" || {
+            echo "::error::Runtime environment file was not created."
+            exit 1
+          }
+
+      - name: Validate deployed runtime configuration
+        env:
+          RUNTIME_ENV_FILE: ${{ github.workspace }}/atunse-runtime.env
+          EXPECTED_ENVIRONMENT: production
+          SERVICE_NAME: ${{ inputs.service_name }}
+        run: |
+          python3 - "$RUNTIME_ENV_FILE" "$EXPECTED_ENVIRONMENT" "$SERVICE_NAME" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          expected = sys.argv[2]
+          service_name = sys.argv[3]
+          try:
+              lines = path.read_text(encoding="utf-8").splitlines()
+          except (OSError, UnicodeError):
+              raise SystemExit("Could not read the runtime configuration file as UTF-8.")
+
+          seen = set()
+          environment = None
+          for line_number, line in enumerate(lines, start=1):
+              stripped = line.strip()
+              if not stripped or stripped.startswith("#"):
+                  continue
+              key, separator, value = stripped.partition("=")
+              if not separator or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
+                  raise SystemExit(f"Runtime configuration line {line_number} is not KEY=VALUE.")
+              if key in seen:
+                  raise SystemExit(f"Runtime configuration sets {key} more than once.")
+              seen.add(key)
+              if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                  value = value[1:-1]
+              lowered = value.lower()
+              if "localhost" in lowered or "127.0.0.1" in lowered or "::1" in lowered:
+                  raise SystemExit(f"Runtime configuration value for {key} points at localhost.")
+              if key == "ENVIRONMENT":
+                  environment = value
+
+          if environment is not None and environment != expected:
+              raise SystemExit(f"Runtime configuration must set ENVIRONMENT={expected}.")
+          if service_name != "atunse-gateway" and environment is None:
+              raise SystemExit(f"Runtime configuration must set ENVIRONMENT={expected}.")
+          PY
+
+      - name: Authenticate to GCP via Workload Identity Federation (pull)
+        if: steps.config.outputs.cloud_provider == 'gcp'
+        id: gcp_auth_pull
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.GCP_PULL_SERVICE_ACCOUNT }}
+          token_format: access_token
+
+      - name: Deploy promoted digest and rotate Swarm runtime secret over SSH
+        if: steps.config.outputs.cloud_provider != 'aws'
+        env:
+          CLOUD_PROVIDER: ${{ steps.config.outputs.cloud_provider }}
+          GCP_PULL_ACCESS_TOKEN: ${{ steps.gcp_auth_pull.outputs.access_token }}
+          SWARM_SERVICE: ${{ inputs.swarm_service }}
+          SECRET_VARIABLE: ${{ inputs.secret_variable }}
+          IMAGE_VARIABLE: ${{ inputs.image_variable }}
+          HEALTHCHECK_URL: ${{ inputs.healthcheck_url }}
+          MIGRATION_COMMANDS: ${{ inputs.migration_commands }}
+          ADDITIONAL_SWARM_SERVICES: ${{ inputs.additional_swarm_services }}
+          IMAGE_REF: ${{ steps.image_ref.outputs.image_ref }}
+          RUNTIME_ENV_FILE: ${{ github.workspace }}/atunse-runtime.env
+          SERVICE_NAME: ${{ inputs.service_name }}
+          RELEASE_COMMIT: ${{ needs.promote-and-scan.outputs.release_commit }}
+        run: |
+          set -euo pipefail
+          SSH=()
+          DOCKER_CONFIG_PATH=""
+          cleanup_deploy_files() {
+            rm -f "$RUNTIME_ENV_FILE" "$RUNNER_TEMP/swarm-key" "$RUNNER_TEMP/known-hosts"
+            if [[ -n "$DOCKER_CONFIG_PATH" ]] && ((${#SSH[@]})); then
+              if ! "${SSH[@]}" "rm -rf -- '$DOCKER_CONFIG_PATH'"; then
+                echo "::warning::Could not remove the temporary remote Docker credential directory."
+              fi
+            fi
+          }
+          trap cleanup_deploy_files EXIT
+          [[ "$SWARM_SERVICE" =~ ^[a-zA-Z0-9_.-]+$ ]] || {
+            echo "::error::Invalid Swarm service name '$SWARM_SERVICE'."
+            exit 1
+          }
+          [[ "$SECRET_VARIABLE" =~ ^[A-Z][A-Z0-9_]*$ ]] || {
+            echo "::error::Invalid Swarm runtime secret variable '$SECRET_VARIABLE'."
+            exit 1
+          }
+          [[ "$IMAGE_VARIABLE" =~ ^[A-Z][A-Z0-9_]*$ ]] || {
+            echo "::error::Invalid Swarm image variable '$IMAGE_VARIABLE'."
+            exit 1
+          }
+          [[ "$HEALTHCHECK_URL" =~ ^http://atunse-[a-z0-9-]+:[0-9]{1,5}(/health|/_gateway/health|/_health/live)$ ]] || {
+            echo "::error::Health check URL must name a service on the overlay: http://<service>:<port>/health (no service publishes a port)."
+            exit 1
+          }
+          [[ "$IMAGE_REF" =~ @sha256:[a-f0-9]{64}$ ]] || {
+            echo "::error::Deployment image reference is not an immutable OCI digest."
+            exit 1
+          }
+          if ! jq -e '
+            type == "array" and length <= 8 and all(.[];
+              type == "object" and
+              ((has("entrypoint") | not) or
+                (.entrypoint | type == "string" and test("^/[A-Za-z0-9_./-]{1,128}$"))) and
+              (.args | type == "array" and length > 0 and length <= 16 and
+                all(.[]; type == "string" and test("^[A-Za-z0-9_.,:/@=+%~^-]{1,128}$")))
+            )
+          ' <<< "$MIGRATION_COMMANDS" >/dev/null; then
+            echo "::error::migration_commands must be a JSON array of {\"entrypoint\":\"/path\",\"args\":[\"...\"]} jobs."
+            exit 1
+          fi
+          MIGRATION_JOB_LINES="$(jq -r '.[] | "\(.entrypoint // "")|\(.args | join(" "))"' <<< "$MIGRATION_COMMANDS")"
+          test -s "$RUNTIME_ENV_FILE" || {
+            echo "::error::Infisical did not produce a non-empty runtime configuration file."
+            exit 1
+          }
+
+          printf '%s\n' "$SWARM_SSH_PRIVATE_KEY" > "$RUNNER_TEMP/swarm-key"
+          printf '%s\n' "$SWARM_SSH_KNOWN_HOSTS" > "$RUNNER_TEMP/known-hosts"
+          chmod 600 "$RUNNER_TEMP/swarm-key" "$RUNNER_TEMP/known-hosts"
+          SSH=(ssh -i "$RUNNER_TEMP/swarm-key" -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known-hosts" \
+            -o ConnectTimeout=15 "$SWARM_SSH_USER@$SWARM_MANAGER_HOST")
+
+          SECRET_NAME="${SWARM_SERVICE}-production-${RELEASE_COMMIT:0:12}-${GITHUB_RUN_ATTEMPT}"
+          [[ "$SECRET_NAME" =~ ^[a-zA-Z0-9_.-]{1,64}$ ]] || {
+            echo "::error::Generated Swarm secret name '$SECRET_NAME' exceeds the allowed format."
+            exit 1
+          }
+          DOCKER_CONFIG_PATH="/tmp/atunse-docker-config-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          "${SSH[@]}" "mkdir -m 700 '$DOCKER_CONFIG_PATH'"
+          case "$CLOUD_PROVIDER" in
+            oci)
+              OCI_USERNAME_PATTERN='^[A-Za-z0-9._/@+-]+$'
+              [[ "$OCI_PULL_USERNAME" =~ $OCI_USERNAME_PATTERN ]] || {
+                echo "::error::OCI_PULL_USERNAME contains unsupported shell characters."
+                exit 1
+              }
+              [[ "$OCI_REGISTRY" =~ ^[A-Za-z0-9.-]+$ ]] || {
+                echo "::error::OCI_REGISTRY contains unsupported shell characters."
+                exit 1
+              }
+              printf '%s' "$OCI_PULL_AUTH_TOKEN" | "${SSH[@]}" \
+                "DOCKER_CONFIG='$DOCKER_CONFIG_PATH' docker login '$OCI_REGISTRY' --username '$OCI_PULL_USERNAME' --password-stdin"
+              ;;
+            gcp)
+              [[ "$GCP_REGISTRY" =~ ^[A-Za-z0-9.-]+$ ]] || {
+                echo "::error::GCP_REGISTRY contains unsupported shell characters."
+                exit 1
+              }
+              printf '%s' "$GCP_PULL_ACCESS_TOKEN" | "${SSH[@]}" \
+                "DOCKER_CONFIG='$DOCKER_CONFIG_PATH' docker login 'https://$GCP_REGISTRY' --username oauth2accesstoken --password-stdin"
+              ;;
+          esac
+          "${SSH[@]}" "docker secret create '$SECRET_NAME' -" < "$RUNTIME_ENV_FILE"
+          "${SSH[@]}" bash -s -- "$SWARM_SERVICE" "$ADDITIONAL_SWARM_SERVICES" "$IMAGE_REF" "$SECRET_NAME" "$SECRET_VARIABLE" "$IMAGE_VARIABLE" "$SWARM_PROD_ENV_FILE" "$DOCKER_CONFIG_PATH" "$HEALTHCHECK_URL" "$MIGRATION_JOB_LINES" <<'REMOTE'
+          set -Eeuo pipefail
+          primary_service="$1"
+          extra_services="$2"
+          image_ref="$3"
+          new_secret="$4"
+          secret_variable="$5"
+          image_variable="$6"
+          swarm_env_file="$7"
+          export DOCKER_CONFIG="$8"
+          healthcheck_url="$9"
+          migration_jobs="${10}"
+          updated_services=()
+          migration_services=()
+          old_secrets=()
+          deployment_committed=false
+          env_file_temp=""
+          handle_error() {
+            status=$?
+            trap - ERR
+            if [[ "$deployment_committed" != true ]]; then
+              echo "Deployment failed; rolling back updated production services." >&2
+              for migrate_service in ${migration_services[@]+"${migration_services[@]}"}; do
+                docker service rm "$migrate_service" >/dev/null 2>&1 || true
+              done
+              for updated_service in "${updated_services[@]}"; do
+                docker service rollback --detach=false "$updated_service" || \
+                  echo "Rollback failed for Swarm service '$updated_service'." >&2
+              done
+              docker secret rm "$new_secret" || \
+                echo "Could not remove failed deployment secret '$new_secret'; verify whether a service still references it." >&2
+            else
+              echo "Deployment is committed; post-deployment cleanup failed. No rollback was attempted." >&2
+            fi
+            exit "$status"
+          }
+          trap handle_error ERR
+          cleanup_remote_files() {
+            if [[ -n "$env_file_temp" ]]; then
+              rm -f -- "$env_file_temp"
+            fi
+            rm -rf -- "$DOCKER_CONFIG"
+          }
+          trap cleanup_remote_files EXIT
+          if [[ ! -f "$swarm_env_file" ]]; then
+            echo "Swarm environment file '$swarm_env_file' does not exist; initialize the manager stack configuration before deployment." >&2
+            exit 1
+          fi
+          services=("$primary_service")
+          if [[ -n "$extra_services" ]]; then
+            while IFS= read -r service; do
+              [[ -z "$service" ]] || services+=("$service")
+            done <<< "$extra_services"
+          fi
+          migration_index=0
+          migration_run="$(date +%s)-$RANDOM"
+          while IFS= read -r migration_line; do
+            [[ -z "$migration_line" ]] && continue
+            migration_index=$((migration_index + 1))
+            migrate_entrypoint="${migration_line%%|*}"
+            migrate_arg_string="${migration_line#*|}"
+            migrate_service="migrate-${primary_service##*_}-${migration_index}-${migration_run}"
+            # --detach is required: docker service create waits for a
+            # replicated-job to complete, and a failed job never completes.
+            create_cmd=(docker service create --detach --mode replicated-job
+              --name "$migrate_service"
+              --network atunse-net
+              --secret "source=$new_secret,target=runtime_env"
+              --env "ATUNSE_RUNTIME_ENV_FILE=/run/secrets/runtime_env"
+              --restart-condition none
+              --with-registry-auth)
+            [[ -z "$migrate_entrypoint" ]] || create_cmd+=(--entrypoint "$migrate_entrypoint")
+            read -ra migrate_argv <<< "$migrate_arg_string"
+            create_cmd+=("$image_ref" ${migrate_argv[@]+"${migrate_argv[@]}"})
+            "${create_cmd[@]}"
+            migration_services+=("$migrate_service")
+            migrate_deadline=$(( $(date +%s) + 600 ))
+            migrate_finished=false
+            while (( $(date +%s) < migrate_deadline )); do
+              task_state="$(docker service ps --no-trunc --format '{{.CurrentState}}' "$migrate_service" 2>/dev/null | head -n 1)"
+              case "$task_state" in
+                *Running*|*Pending*|*Preparing*|*Assigned*|*Accepted*|*Starting*|"") sleep 3 ;;
+                *) migrate_finished=true; break ;;
+              esac
+            done
+            final_state="$(docker service ps --no-trunc --format '{{.CurrentState}}|{{.Error}}' "$migrate_service" | head -n 1)"
+            IFS='|' read -r final_current final_error <<< "$final_state"
+            if [[ "$migrate_finished" != true || "$final_current" != *Complete* || "$final_current" == *Failed* || -n "$final_error" ]]; then
+              echo "Migration command ${migration_index} for $primary_service did not complete successfully." >&2
+              docker service logs --raw --timestamps --tail 200 "$migrate_service" >&2 || true
+              false
+            fi
+            echo "Migration command ${migration_index} completed for $primary_service."
+            docker service rm "$migrate_service" >/dev/null
+            unset 'migration_services[${#migration_services[@]}-1]'
+          done <<< "$migration_jobs"
+          for service in "${services[@]}"; do
+            [[ "$service" =~ ^[a-zA-Z0-9_.-]+$ ]] || {
+              echo "Invalid Swarm service name '$service'." >&2
+              false
+            }
+            if ! docker service inspect "$service" >/dev/null 2>&1; then
+              echo "Swarm service '$service' does not exist. Deploy the stack before enabling automated deployments." >&2
+              false
+            fi
+            old_secret="$(docker service inspect --format '{{range .Spec.TaskTemplate.ContainerSpec.Secrets}}{{if eq .File.Name "runtime_env"}}{{.SecretName}}{{end}}{{end}}' "$service")"
+            updated_services+=("$service")
+            if [[ -n "$old_secret" ]]; then
+              old_secrets+=("$old_secret")
+              docker service update --detach=false --with-registry-auth \
+                --image "$image_ref" --secret-add "source=$new_secret,target=runtime_env" \
+                --secret-rm "$old_secret" "$service"
+            else
+              docker service update --detach=false --with-registry-auth \
+                --image "$image_ref" --secret-add "source=$new_secret,target=runtime_env" "$service"
+            fi
+          done
+          healthcheck_image="$(grep -E '^HEALTHCHECK_IMAGE=' "$swarm_env_file" | cut -d= -f2-)"
+          [[ "$healthcheck_image" =~ @sha256:[a-f0-9]{64}$ ]] || {
+            echo "HEALTHCHECK_IMAGE in $swarm_env_file must be a curl image by digest." >&2
+            false
+          }
+          healthcheck_passed=false
+          for attempt in {1..12}; do
+            if docker run --rm --network atunse-net "$healthcheck_image" --fail --silent --show-error --max-time 10 "$healthcheck_url"; then
+              healthcheck_passed=true
+              break
+            fi
+            echo "Health check attempt $attempt/12 failed for $healthcheck_url." >&2
+            sleep 5
+          done
+          if [[ "$healthcheck_passed" != true ]]; then
+            echo "Production service did not pass its HTTP health check: $healthcheck_url" >&2
+            false
+          fi
+          env_file_temp="$(mktemp "${swarm_env_file}.XXXXXX")"
+          awk -v secret_key="$secret_variable" -v image_key="$image_variable" \
+            'index($0, secret_key "=") != 1 && index($0, image_key "=") != 1 { print }' \
+            "$swarm_env_file" > "$env_file_temp"
+          printf '%s=%s\n' "$secret_variable" "$new_secret" >> "$env_file_temp"
+          printf '%s=%s\n' "$image_variable" "$image_ref" >> "$env_file_temp"
+          chmod --reference="$swarm_env_file" "$env_file_temp"
+          mv "$env_file_temp" "$swarm_env_file"
+          deployment_committed=true
+          if ((${#old_secrets[@]})); then
+            mapfile -t unique_old_secrets < <(printf '%s\n' "${old_secrets[@]}" | sort -u)
+            for old_secret in "${unique_old_secrets[@]}"; do
+              docker secret rm "$old_secret"
+            done
+          fi
+          REMOTE
+
+      - name: Assume AWS SSM deployment role
+        if: steps.config.outputs.cloud_provider == 'aws'
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ env.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy promoted image and runtime secret through SSM
+        if: steps.config.outputs.cloud_provider == 'aws'
+        env:
+          AWS_REGION: ${{ env.AWS_REGION }}
+          AWS_DEPLOYMENT_BUCKET: ${{ env.AWS_DEPLOYMENT_BUCKET }}
+          AWS_DEPLOY_DOCUMENT_NAME: ${{ env.AWS_DEPLOY_DOCUMENT_NAME }}
+          SWARM_MANAGER_INSTANCE_ID: ${{ env.SWARM_MANAGER_INSTANCE_ID }}
+          SWARM_SERVICE: ${{ inputs.swarm_service }}
+          ADDITIONAL_SWARM_SERVICES: ${{ inputs.additional_swarm_services }}
+          SECRET_VARIABLE: ${{ inputs.secret_variable }}
+          IMAGE_VARIABLE: ${{ inputs.image_variable }}
+          HEALTHCHECK_URL: ${{ inputs.healthcheck_url }}
+          MIGRATION_COMMANDS: ${{ inputs.migration_commands }}
+          ADDITIONAL_SERVICE_COMMANDS: ${{ inputs.additional_service_commands }}
+          IMAGE_REF: ${{ steps.image_ref.outputs.image_ref }}
+          RUNTIME_ENV_FILE: ${{ github.workspace }}/atunse-runtime.env
+          SWARM_ENV_FILE: ${{ env.SWARM_PROD_ENV_FILE }}
+          SWARM_DOCKER_NETWORK: ${{ env.SWARM_PROD_NETWORK }}
+          HEALTHCHECK_IMAGE: ${{ env.HEALTHCHECK_IMAGE }}
+          DEPLOY_ENVIRONMENT: production
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$SWARM_SERVICE" =~ ^[a-zA-Z0-9_.-]+$ ]] || {
+            echo "::error::Invalid Swarm service name."
+            exit 1
+          }
+          [[ "$DEPLOY_ENVIRONMENT" == "production" ]] || {
+            echo "::error::The production workflow can only deploy to production."
+            exit 1
+          }
+          [[ "$SECRET_VARIABLE" =~ ^[A-Z][A-Z0-9_]*$ && "$IMAGE_VARIABLE" =~ ^[A-Z][A-Z0-9_]*$ ]] || {
+            echo "::error::Invalid Swarm runtime variable name."
+            exit 1
+          }
+          [[ "$HEALTHCHECK_URL" =~ ^http://atunse-[a-z0-9-]+:[0-9]{1,5}(/health|/_gateway/health|/_health/live)$ ]] || {
+            echo "::error::Health check URL must name a service on the private overlay."
+            exit 1
+          }
+          [[ "$IMAGE_REF" =~ @sha256:[a-f0-9]{64}$ ]] || {
+            echo "::error::Deployment image reference is not an immutable OCI digest."
+            exit 1
+          }
+          [[ "$SWARM_ENV_FILE" == /* && "$SWARM_ENV_FILE" != *$'\n'* ]] || {
+            echo "::error::SWARM_PROD_ENV_FILE must be an absolute path without line breaks."
+            exit 1
+          }
+          [[ "$GITHUB_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
+            echo "::error::Unexpected repository name in deployment context."
+            exit 1
+          }
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40,64}$ ]] || {
+            echo "::error::Unexpected commit SHA in deployment context."
+            exit 1
+          }
+          [[ "$SWARM_MANAGER_INSTANCE_ID" =~ ^i-[0-9a-f]+$ ]] || {
+            echo "::error::Invalid Swarm manager instance ID."
+            exit 1
+          }
+          [[ "$AWS_DEPLOYMENT_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] || {
+            echo "::error::Invalid deployment bucket name."
+            exit 1
+          }
+          [[ "$AWS_DEPLOY_DOCUMENT_NAME" =~ ^[A-Za-z0-9_.-]{1,128}$ ]] || {
+            echo "::error::Invalid SSM deployment document name."
+            exit 1
+          }
+          test -s "$RUNTIME_ENV_FILE" || {
+            echo "::error::Infisical did not produce a non-empty runtime configuration file."
+            exit 1
+          }
+          if ! jq -e '
+            type == "array" and length <= 8 and all(.[];
+              type == "object" and
+              ((has("entrypoint") | not) or
+                (.entrypoint | type == "string" and test("^/[A-Za-z0-9_./-]{1,128}$"))) and
+              (.args | type == "array" and length > 0 and length <= 16 and
+                all(.[]; type == "string" and test("^[A-Za-z0-9_.,:/@=+%~^-]{1,128}$")))
+            )
+          ' <<< "$MIGRATION_COMMANDS" >/dev/null; then
+            echo "::error::migration_commands must be a JSON array of {\"entrypoint\":\"/path\",\"args\":[\"...\"]} jobs."
+            exit 1
+          fi
+          if ! jq -e '
+            type == "object" and all(to_entries[];
+              (.key | type == "string" and test("^[a-zA-Z0-9_.-]{1,128}$")) and
+              (.value | type == "array" and length > 0 and length <= 16 and
+                all(.[]; type == "string" and test("^[A-Za-z0-9_.,:/@=+%~^-]{1,128}$")))
+            )
+          ' <<< "$ADDITIONAL_SERVICE_COMMANDS" >/dev/null; then
+            echo "::error::additional_service_commands must be a JSON object mapping service names to argv arrays."
+            exit 1
+          fi
+
+          workdir="$(mktemp -d "$RUNNER_TEMP/atunse-ssm.XXXXXX")"
+          object_key="deploy/${DEPLOY_ENVIRONMENT}/${GITHUB_REPOSITORY}/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/${GITHUB_SHA}"
+          object_uploaded=false
+          cleanup() {
+            status=$?
+            trap - EXIT
+            rm -rf -- "$workdir"
+            rm -f -- "$RUNTIME_ENV_FILE"
+            if [[ "$object_uploaded" == true ]]; then
+              for suffix in context.json runtime.env; do
+                if ! aws s3 rm "s3://${AWS_DEPLOYMENT_BUCKET}/${object_key}.${suffix}" --region "$AWS_REGION" --only-show-errors; then
+                  echo "::error::Could not remove temporary deployment object ${suffix}; bucket lifecycle expiry remains enabled."
+                  status=1
+                fi
+              done
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          repository_hash="$(printf '%s' "$GITHUB_REPOSITORY" | sha256sum | cut -c1-8)"
+          secret_name="atunse-${DEPLOY_ENVIRONMENT}-${repository_hash}-${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ ${#secret_name} -le 64 ]] || {
+            echo "::error::Generated Swarm secret name exceeds the 64-character limit."
+            exit 1
+          }
+          jq -n \
+            --arg swarm_env_file "$SWARM_ENV_FILE" \
+            --arg healthcheck_image "$HEALTHCHECK_IMAGE" \
+            --arg image_ref "$IMAGE_REF" \
+            --arg secret_variable "$SECRET_VARIABLE" \
+            --arg image_variable "$IMAGE_VARIABLE" \
+            --arg healthcheck_url "$HEALTHCHECK_URL" \
+            --arg migration_commands "$MIGRATION_COMMANDS" \
+            --arg additional_service_commands "$ADDITIONAL_SERVICE_COMMANDS" \
+            --arg registry "$AWS_REGISTRY" \
+            --arg region "$AWS_REGION" \
+            --arg docker_network "$SWARM_DOCKER_NETWORK" \
+            --arg secret_name "$secret_name" \
+            --arg service "$SWARM_SERVICE" \
+            --arg additional "$ADDITIONAL_SWARM_SERVICES" \
+            --arg environment "$DEPLOY_ENVIRONMENT" \
+            '{swarm_env_file:$swarm_env_file,healthcheck_image:$healthcheck_image,image_ref:$image_ref,secret_variable:$secret_variable,image_variable:$image_variable,healthcheck_url:$healthcheck_url,migration_commands:($migration_commands|fromjson),additional_service_commands:($additional_service_commands|fromjson),registry:$registry,region:$region,docker_network:$docker_network,environment:$environment,secret_name:$secret_name,update:{parallelism:1,delay:"10s",failure_action:"rollback",monitor:"30s",order:"stop-first"},services:([$service]+($additional|split("\n")|map(select(length>0))))}' \
+            > "$workdir/context.json"
+          install -m 600 "$RUNTIME_ENV_FILE" "$workdir/runtime.env"
+          aws s3 cp "$workdir/context.json" "s3://${AWS_DEPLOYMENT_BUCKET}/${object_key}.context.json" \
+            --region "$AWS_REGION" --sse AES256 --only-show-errors
+          object_uploaded=true
+          aws s3 cp "$workdir/runtime.env" "s3://${AWS_DEPLOYMENT_BUCKET}/${object_key}.runtime.env" \
+            --region "$AWS_REGION" --sse AES256 --only-show-errors
+
+          command_id="$(aws ssm send-command \
+            --instance-ids "$SWARM_MANAGER_INSTANCE_ID" \
+            --document-name "$AWS_DEPLOY_DOCUMENT_NAME" \
+            --parameters "$(jq -cn --arg bucket "$AWS_DEPLOYMENT_BUCKET" --arg key "$object_key" --arg region "$AWS_REGION" --arg environment "$DEPLOY_ENVIRONMENT" '{Bucket:[$bucket],ObjectKey:[$key],Region:[$region],Environment:[$environment]}')" \
+            --query 'Command.CommandId' --output text)"
+          [[ "$command_id" =~ ^[a-f0-9-]+$ ]] || {
+            echo "::error::AWS Systems Manager returned an invalid command ID."
+            exit 1
+          }
+          if aws ssm wait command-executed --command-id "$command_id" \
+            --instance-id "$SWARM_MANAGER_INSTANCE_ID"; then
+            aws ssm get-command-invocation --command-id "$command_id" \
+              --instance-id "$SWARM_MANAGER_INSTANCE_ID" \
+              --query StandardOutputContent --output text
+          else
+            echo "SSM command ID: $command_id"
+            if ! invocation="$(aws ssm get-command-invocation --command-id "$command_id" \
+              --instance-id "$SWARM_MANAGER_INSTANCE_ID" \
+              --query '{Status:Status,Details:StandardErrorContent,Output:StandardOutputContent}' --output json)"; then
+              echo "::error::Could not retrieve the failed SSM command invocation details."
+              exit 1
+            fi
+            printf '%s\n' "$invocation"
+            invocation_status="$(jq -er '.Status' <<< "$invocation")"
+            case "$invocation_status" in
+              Pending|InProgress|Delayed|Cancelling)
+                echo "::error::The SSM deployment is still $invocation_status after the wait limit. Do not rerun yet. Check this command ID in AWS Systems Manager Run Command."
+                ;;
+              Failed|TimedOut|Cancelled)
+                echo "::error::The SSM deployment command ended with status $invocation_status. Review the invocation output above."
+                ;;
+              *)
+                echo "::error::The SSM deployment waiter stopped with unexpected status '$invocation_status'. Check this command ID in AWS Systems Manager Run Command."
+                ;;
+            esac
+            exit 1
+          fi
