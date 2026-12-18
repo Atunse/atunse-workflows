@@ -101,6 +101,19 @@ invalid, or cannot read the private repository. Branch selection removes the
 manual SHA update but does not remove this private-repository access
 requirement.
 
+To create the token, sign in to GitHub as an account authorized to access
+`atunse-infra`, then open **Settings > Developer settings > Personal access
+tokens > Fine-grained tokens > Generate new token**. Set the resource owner
+to `jamesadewara`, choose **Only select repositories**, select
+`atunse-infra`, and grant **Repository permissions > Contents: Read-only**.
+Choose an expiration, generate the token, and copy it while GitHub shows it.
+In every private service repository that calls a deploy workflow, open
+**Settings > Secrets and variables > Actions > Secrets > New repository
+secret**; create `INFRA_REPOSITORY_READ_TOKEN` and paste the token as its
+value. Do not put the token in `.env`, a workflow variable, or this shared
+`atunse-workflows` repository. Rotate it before expiration by replacing the
+secret in each caller repository.
+
 ## 3. Infisical bootstrap identifiers - same for every cloud
 
 ```bash
@@ -108,6 +121,11 @@ requirement.
 Org Settings > Machine Identities > atunse-github-actions   -> INFISICAL_IDENTITY_ID
 Project Settings > General > Slug                            -> INFISICAL_PROJECT_SLUG
 ```
+The current `atunse-github-actions` identity ID is
+`64c75114-2cd3-46e3-ba47-4ed8200f2822`. Confirm it in Infisical before
+copying it; if the identity is recreated, update this ID and the GitHub
+Actions variable in every caller repository.
+
 ```
 INFISICAL_OIDC_AUDIENCE = https://github.com/jamesadewara
 INFISICAL_DOMAIN        = https://app.infisical.com
@@ -119,7 +137,7 @@ INFISICAL_DOMAIN        = https://app.infisical.com
 ```bash
 terraform output swarm_manager_public_ip
 ```
-Enter the resulting IP as `SWARM_MANAGER_HOST` in `/shared/infra/swarm`.
+Enter the resulting IP as `SWARM_MANAGER_HOST` in `/shared/infra`.
 For AWS deployments, store `SWARM_MANAGER_INSTANCE_ID` in `/shared/infra/deploy`
 in both environments. The GitHub workflow invokes the manager through AWS
 Systems Manager and does not need its SSH private key or host key. Terraform
@@ -138,9 +156,12 @@ ssh -i ~/.ssh/<ssh-key> ubuntu@<manager-ip> 'realpath ~/swarm/.env'             
 
 Store `SWARM_STAGING_ENV_FILE` in the Staging Infisical environment and
 `SWARM_PROD_ENV_FILE` in the `prod` Infisical environment, both under
-`/shared/infra/swarm`. Also store `SWARM_STAGING_NETWORK` and
+`/shared/infra`. Also store `SWARM_STAGING_NETWORK` and
 `SWARM_PROD_NETWORK` there with the exact overlay network names created by
-the stack. The workflows validate and use their matching environment's
+the stack. Keep these values at `/shared/infra`; do not create a separate
+`/shared/infra/swarm` folder or duplicate these keys in child folders.
+Duplicate values can make the workflow's recursive Infisical export
+ambiguous. The workflows validate and use their matching environment's
 values.
 
 ## 5. atunse-workflows
@@ -171,12 +192,27 @@ repository, are:
 ```text
 CI_SKIP_LINT = true
 CI_SKIP_SCAN = true
+CI_SKIP_TESTS = true
 ```
 
-They are disabled by default. Missing, empty, `false`, or any value other
-than the exact lowercase string `true` keeps the checks enabled. These
-variables skip reusable CI checks only. Staging and production deployment
-image scans remain enabled.
+All three are opt-in and disabled by default. Missing, empty, `false`, or
+any value other than the exact lowercase string `true` keeps the
+corresponding checks enabled. `CI_SKIP_TESTS` skips backend test commands
+and their test database setup; `CI_SKIP_LINT` skips reusable-workflow lint
+checks; `CI_SKIP_SCAN` skips reusable-workflow scans. These variables do
+not skip builds or staging/production deployment image scans. Remove the
+variable or set it to `false` to re-enable its checks.
+
+### Infisical `/shared/infra`, environment-specific flags
+
+Terraform writes `STAGING_INFRA_ENABLED` to the Infisical `staging`
+environment and `PRODUCTION_INFRA_ENABLED` to `prod`, both at
+`/shared/infra`. These values are derived from the Terraform
+`staging_worker_enabled` and `production_worker_enabled` settings; do not
+manually change them in Infisical. The deployment workflow skips an
+environment whose infrastructure flag is `false`. Enable the corresponding
+workers through the reviewed Terraform configuration and apply it before
+expecting deployments to run.
 
 ### Infisical `/shared/infra/deploy`, both environments
 
@@ -195,7 +231,7 @@ OCI_PUSH_AUTH_TOKEN, OCI_PULL_USERNAME,
 OCI_PULL_AUTH_TOKEN                                  <- entered by hand, section 1 (oci)
 ```
 
-### Infisical `/shared/infra/swarm`, both environments
+### Infisical `/shared/infra`, both environments
 
 ```
 SWARM_MANAGER_HOST, SWARM_SSH_USER, SWARM_SSH_PRIVATE_KEY,
@@ -204,6 +240,11 @@ SWARM_STAGING_ENV_FILE                                       <- both providers, 
 SWARM_PROD_ENV_FILE                                          <- both providers, prod env
 SWARM_STAGING_NETWORK, SWARM_PROD_NETWORK                   <- both providers
 ```
+
+These are all stored at `/shared/infra`, not in a `/shared/infra/swarm`
+subfolder. The flags `STAGING_INFRA_ENABLED` and
+`PRODUCTION_INFRA_ENABLED` are also at `/shared/infra` and are managed by
+Terraform.
 
 ### In the repo's own workflow files, not Settings
 
