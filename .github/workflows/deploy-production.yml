@@ -229,9 +229,11 @@ jobs:
         run: |
           if [ -f go.mod ]; then
             # Remove the local development replace directive first
-            go mod edit -dropreplace=atunse-contracts
+            go mod edit -dropreplace=atunse-contracts || true
             # Add the CI replace directive
             go mod edit -replace=atunse-contracts@v0.0.0=./atunse-contracts/gen/go
+            # Verify the replace directive was added
+            cat go.mod
             go mod download
           fi
 
