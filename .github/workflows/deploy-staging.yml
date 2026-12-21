@@ -96,7 +96,7 @@ permissions:
 concurrency:
   group: atunse-staging-${{ inputs.service_name }}
   cancel-in-progress: false
-
+ 
 jobs:
   ci:
     if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main' && !startsWith(github.head_ref, 'release/')
