@@ -90,6 +90,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' &&
        github.ref == 'refs/heads/main')
     name: Validate candidate before production promotion
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write

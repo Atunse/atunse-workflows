@@ -101,6 +101,7 @@ jobs:
   ci:
     if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main' && !startsWith(github.head_ref, 'release/')
     name: Validate candidate before staging deployment
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
