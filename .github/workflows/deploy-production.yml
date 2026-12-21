@@ -93,14 +93,41 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: ./.github/workflows/reusable-ci.yml
-    with:
-      service_name: ${{ inputs.service_name }}
-      language: ${{ inputs.language }}
-      test_runner: ${{ inputs.test_runner }}
-      test_settings_module: ${{ inputs.test_settings_module }}
-      skip_integration_tests: ${{ inputs.skip_integration_tests }}
-      validate_container: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Clone atunse-contracts for Go services
+        if: inputs.language == 'go'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Atunse/atunse-contracts
+          ref: main
+          path: atunse-contracts
+
+      - name: Update go.mod to use local contracts
+        if: inputs.language == 'go'
+        run: |
+          if [ -f go.mod ]; then
+            # Remove any existing replace directive
+            go mod edit -dropreplace=github.com/Atunse/atunse-contracts/gen/go || true
+            # Add replace directive to use checked-out contracts (latest main)
+            go mod edit -replace=github.com/Atunse/atunse-contracts/gen/go=./atunse-contracts/gen/go
+            # Set to latest main commit
+            go get github.com/Atunse/atunse-contracts/gen/go@main
+            go mod tidy
+            # Verify the replace directive was added
+            cat go.mod
+          fi
+
+      - name: Call reusable CI
+        uses: ./.github/workflows/reusable-ci.yml
+        with:
+          service_name: ${{ inputs.service_name }}
+          language: ${{ inputs.language }}
+          test_runner: ${{ inputs.test_runner }}
+          test_settings_module: ${{ inputs.test_settings_module }}
+          skip_integration_tests: ${{ inputs.skip_integration_tests }}
+          validate_container: false
 
   check-production-infra:
     if: >-
