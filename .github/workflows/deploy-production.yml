@@ -228,8 +228,10 @@ jobs:
         if: inputs.language == 'go'
         run: |
           if [ -f go.mod ]; then
-            # Replace the local development path with CI path
-            sed -i 's|replace atunse-contracts => ../atunse-contracts/gen/go|replace atunse-contracts => ./atunse-contracts/gen/go|' go.mod
+            # Remove the local development replace directive first
+            go mod edit -dropreplace=atunse-contracts
+            # Add the CI replace directive
+            go mod edit -replace=atunse-contracts@v0.0.0=./atunse-contracts/gen/go
             go mod download
           fi
 
