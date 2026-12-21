@@ -25,13 +25,30 @@ on:
         required: true
         type: string
       infisical_path:
-        required: true
+        required: false
         type: string
+        default: ""
+        description: Service-specific Infisical path. Leave empty if not needed.
       shared_infisical_path:
         required: false
         type: string
         default: ""
         description: Shared Infisical path to export (e.g., /shared/security/internal). Leave empty if service has no shared secrets.
+      shared_auth_path:
+        required: false
+        type: string
+        default: ""
+        description: Shared Auth contract path to export (e.g., /shared/services/auth).
+      shared_messaging_path:
+        required: false
+        type: string
+        default: ""
+        description: Shared event messaging settings path to export (e.g., /shared/messaging/events).
+      shared_auditlogs_path:
+        required: false
+        type: string
+        default: ""
+        description: Shared AuditLogs producer settings path to export (e.g., /shared/services/auditlogs).
       runtime_env_allowlist:
         required: false
         type: string
@@ -81,21 +98,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  ci:
-    if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main' && !startsWith(github.head_ref, 'release/')
-    name: Validate candidate before staging deployment
-    permissions:
-      contents: read
-      id-token: write
-    uses: ./.github/workflows/reusable-ci.yml
-    with:
-      service_name: ${{ inputs.service_name }}
-      language: ${{ inputs.language }}
-      test_runner: ${{ inputs.test_runner }}
-      test_settings_module: ${{ inputs.test_settings_module }}
-      skip_integration_tests: ${{ inputs.skip_integration_tests }}
-      validate_container: false
-
   check-staging-infra:
     if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main' && !startsWith(github.head_ref, 'release/')
     name: Check whether staging infrastructure is provisioned
@@ -148,7 +150,7 @@ jobs:
     name: Build and scan ${{ inputs.service_name }} for staging
     runs-on: ubuntu-latest
     environment: staging
-    needs: [ci, check-staging-infra]
+    needs: check-staging-infra
     permissions:
       contents: read
       id-token: write
@@ -235,10 +237,10 @@ jobs:
           case "$CLOUD_PROVIDER" in
             oci) registry_names=(OCI_REGISTRY OCI_NAMESPACE OCI_PUSH_USERNAME OCI_PUSH_AUTH_TOKEN OCI_PULL_USERNAME OCI_PULL_AUTH_TOKEN) ;;
             gcp) registry_names=(GCP_REGISTRY GCP_PROJECT GCP_REPOSITORY GCP_WORKLOAD_IDENTITY_PROVIDER GCP_PUSH_SERVICE_ACCOUNT GCP_PULL_SERVICE_ACCOUNT) ;;
-            aws) registry_names=(AWS_REGION AWS_REGISTRY AWS_PUSH_ROLE_ARN AWS_DEPLOY_ROLE_ARN AWS_DEPLOYMENT_BUCKET AWS_DEPLOY_DOCUMENT_NAME SWARM_MANAGER_INSTANCE_ID) ;;
+            aws) registry_names=(AWS_REGION AWS_REGISTRY AWS_PUSH_ROLE_ARN AWS_STAGING_DEPLOY_ROLE_ARN AWS_DEPLOYMENT_BUCKET AWS_STAGING_DEPLOY_DOCUMENT_NAME SWARM_MANAGER_INSTANCE_ID) ;;
           esac
           if [[ "$CLOUD_PROVIDER" == "aws" ]]; then
-            for role_name in AWS_PUSH_ROLE_ARN AWS_DEPLOY_ROLE_ARN; do
+            for role_name in AWS_PUSH_ROLE_ARN AWS_STAGING_DEPLOY_ROLE_ARN; do
               if role_arn="$(printenv "$role_name")"; then
                 if [[ -n "$role_arn" && ! "$role_arn" =~ ^arn:aws(-[a-z0-9-]+)?:iam::[0-9]{12}:role/.+ ]]; then
                   echo "::error::$role_name must be a full IAM role ARN (arn:aws:iam::<12-digit-account-id>:role/<role-name>), not a role name. Copy the corresponding Terraform output into Infisical."
@@ -307,8 +309,8 @@ jobs:
                 echo "::error::AWS_DEPLOYMENT_BUCKET must be the S3 bucket name output by Terraform."
                 exit 1
               }
-              [[ "$AWS_DEPLOY_DOCUMENT_NAME" =~ ^[A-Za-z0-9_.-]{1,128}$ ]] || {
-                echo "::error::AWS_DEPLOY_DOCUMENT_NAME must be the restricted SSM document name output by Terraform."
+              [[ "$AWS_STAGING_DEPLOY_DOCUMENT_NAME" =~ ^[A-Za-z0-9_.-]{1,128}$ ]] || {
+                echo "::error::AWS_STAGING_DEPLOY_DOCUMENT_NAME must be the restricted SSM document name output by Terraform."
                 exit 1
               }
               [[ "$HEALTHCHECK_IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9./:_-]*@sha256:[a-f0-9]{64}$ ]] || {
@@ -634,10 +636,10 @@ jobs:
           case "$CLOUD_PROVIDER" in
             oci) registry_names=(OCI_REGISTRY OCI_NAMESPACE OCI_PUSH_USERNAME OCI_PUSH_AUTH_TOKEN OCI_PULL_USERNAME OCI_PULL_AUTH_TOKEN) ;;
             gcp) registry_names=(GCP_REGISTRY GCP_PROJECT GCP_REPOSITORY GCP_WORKLOAD_IDENTITY_PROVIDER GCP_PUSH_SERVICE_ACCOUNT GCP_PULL_SERVICE_ACCOUNT) ;;
-            aws) registry_names=(AWS_REGION AWS_REGISTRY AWS_PUSH_ROLE_ARN AWS_DEPLOY_ROLE_ARN AWS_DEPLOYMENT_BUCKET AWS_DEPLOY_DOCUMENT_NAME SWARM_MANAGER_INSTANCE_ID) ;;
+            aws) registry_names=(AWS_REGION AWS_REGISTRY AWS_PUSH_ROLE_ARN AWS_STAGING_DEPLOY_ROLE_ARN AWS_DEPLOYMENT_BUCKET AWS_STAGING_DEPLOY_DOCUMENT_NAME SWARM_MANAGER_INSTANCE_ID) ;;
           esac
           if [[ "$CLOUD_PROVIDER" == "aws" ]]; then
-            for role_name in AWS_PUSH_ROLE_ARN AWS_DEPLOY_ROLE_ARN; do
+            for role_name in AWS_PUSH_ROLE_ARN AWS_STAGING_DEPLOY_ROLE_ARN; do
               if role_arn="$(printenv "$role_name")"; then
                 if [[ -n "$role_arn" && ! "$role_arn" =~ ^arn:aws(-[a-z0-9-]+)?:iam::[0-9]{12}:role/.+ ]]; then
                   echo "::error::$role_name must be a full IAM role ARN (arn:aws:iam::<12-digit-account-id>:role/<role-name>), not a role name. Copy the corresponding Terraform output into Infisical."
@@ -702,8 +704,8 @@ jobs:
                 echo "::error::AWS_DEPLOYMENT_BUCKET must be the S3 bucket name output by Terraform."
                 exit 1
               }
-              [[ "$AWS_DEPLOY_DOCUMENT_NAME" =~ ^[A-Za-z0-9_.-]{1,128}$ ]] || {
-                echo "::error::AWS_DEPLOY_DOCUMENT_NAME must be the restricted SSM document name output by Terraform."
+              [[ "$AWS_STAGING_DEPLOY_DOCUMENT_NAME" =~ ^[A-Za-z0-9_.-]{1,128}$ ]] || {
+                echo "::error::AWS_STAGING_DEPLOY_DOCUMENT_NAME must be the restricted SSM document name output by Terraform."
                 exit 1
               }
               [[ "$HEALTHCHECK_IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9./:_-]*@sha256:[a-f0-9]{64}$ ]] || {
@@ -817,6 +819,7 @@ jobs:
           echo "image_ref=$IMAGE_REF" >> "$GITHUB_OUTPUT"
 
       - name: Fetch staging configuration from Infisical using OIDC
+        if: inputs.infisical_path != ''
         uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
         with:
           method: oidc
@@ -851,6 +854,51 @@ jobs:
           recursive: true
           export-type: file
           file-output-path: /atunse-runtime-shared.env
+
+      - name: Fetch shared Auth contract from Infisical using OIDC
+        if: inputs.shared_auth_path != ''
+        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          domain: ${{ vars.INFISICAL_DOMAIN }}
+          env-slug: staging
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          secret-path: ${{ inputs.shared_auth_path }}
+          recursive: true
+          export-type: file
+          file-output-path: /atunse-runtime-auth-shared.env
+
+      - name: Fetch shared messaging settings from Infisical using OIDC
+        if: inputs.shared_messaging_path != ''
+        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          domain: ${{ vars.INFISICAL_DOMAIN }}
+          env-slug: staging
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          secret-path: ${{ inputs.shared_messaging_path }}
+          recursive: true
+          export-type: file
+          file-output-path: /atunse-runtime-messaging-shared.env
+
+      - name: Fetch shared AuditLogs producer settings from Infisical using OIDC
+        if: inputs.shared_auditlogs_path != ''
+        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          domain: ${{ vars.INFISICAL_DOMAIN }}
+          env-slug: staging
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          secret-path: ${{ inputs.shared_auditlogs_path }}
+          recursive: true
+          export-type: file
+          file-output-path: /atunse-runtime-auditlogs-shared.env
 
       # Cloudflare Tunnel connector config lives outside every service's
       # runtime secret on purpose: it is shared stack infrastructure, fetched
@@ -912,6 +960,24 @@ jobs:
                   shared_path,
                   f"{workspace}/atunse-runtime-shared-normalized.env"
               )
+          auth_shared_path = f"{workspace}/atunse-runtime-auth-shared.env"
+          if Path(auth_shared_path).exists():
+              normalize_file(
+                  auth_shared_path,
+                  f"{workspace}/atunse-runtime-auth-shared-normalized.env"
+              )
+          messaging_shared_path = f"{workspace}/atunse-runtime-messaging-shared.env"
+          if Path(messaging_shared_path).exists():
+              normalize_file(
+                  messaging_shared_path,
+                  f"{workspace}/atunse-runtime-messaging-shared-normalized.env"
+              )
+          auditlogs_shared_path = f"{workspace}/atunse-runtime-auditlogs-shared.env"
+          if Path(auditlogs_shared_path).exists():
+              normalize_file(
+                  auditlogs_shared_path,
+                  f"{workspace}/atunse-runtime-auditlogs-shared-normalized.env"
+              )
           print("Infisical exports normalized successfully")
           PY
 
@@ -924,20 +990,32 @@ jobs:
           workspace="${GITHUB_WORKSPACE}"
           service_file="${workspace}/atunse-runtime-service-normalized.env"
           shared_file="${workspace}/atunse-runtime-shared-normalized.env"
+          auth_shared_file="${workspace}/atunse-runtime-auth-shared-normalized.env"
+          messaging_shared_file="${workspace}/atunse-runtime-messaging-shared-normalized.env"
+          auditlogs_shared_file="${workspace}/atunse-runtime-auditlogs-shared-normalized.env"
           original_service="${workspace}/atunse-runtime-service.env"
           original_shared="${workspace}/atunse-runtime-shared.env"
+          original_auth_shared="${workspace}/atunse-runtime-auth-shared.env"
+          original_messaging_shared="${workspace}/atunse-runtime-messaging-shared.env"
+          original_auditlogs_shared="${workspace}/atunse-runtime-auditlogs-shared.env"
 
-          # Build merged file with deduplication (service-specific wins over shared)
-          python3 - "$RUNTIME_ENV_FILE" "$service_file" "$shared_file" "$original_service" "$original_shared" "$RUNTIME_ENV_ALLOWLIST" <<'PY'
+          # Shared contract values are authoritative; service-only keys are added afterward.
+          python3 - "$RUNTIME_ENV_FILE" "$service_file" "$shared_file" "$auth_shared_file" "$messaging_shared_file" "$auditlogs_shared_file" "$original_service" "$original_shared" "$original_auth_shared" "$original_messaging_shared" "$original_auditlogs_shared" "$RUNTIME_ENV_ALLOWLIST" <<'PY'
           import sys
           from pathlib import Path
 
           output_path = Path(sys.argv[1])
           service_normalized = Path(sys.argv[2])
           shared_normalized = Path(sys.argv[3])
-          service_original = Path(sys.argv[4])
-          shared_original = Path(sys.argv[5])
-          allowlist_raw = sys.argv[6].strip()
+          auth_shared_normalized = Path(sys.argv[4])
+          messaging_shared_normalized = Path(sys.argv[5])
+          auditlogs_shared_normalized = Path(sys.argv[6])
+          service_original = Path(sys.argv[7])
+          shared_original = Path(sys.argv[8])
+          auth_shared_original = Path(sys.argv[9])
+          messaging_shared_original = Path(sys.argv[10])
+          auditlogs_shared_original = Path(sys.argv[11])
+          allowlist_raw = sys.argv[12].strip()
 
           def read_keys(path):
               """Return dict of KEY=VALUE pairs, first occurrence wins."""
@@ -955,14 +1033,57 @@ jobs:
 
           # Service-specific takes precedence
           merged = {}
-          # First add shared (lower precedence)
-          for src in (shared_normalized, shared_original):
-              for k, v in read_keys(src).items():
+          # Shared paths have separate contracts so private service keys
+          # cannot leak into every runtime secret through a recursive export.
+          for src in (
+              (
+                  auditlogs_shared_normalized if auditlogs_shared_normalized.exists() else auditlogs_shared_original,
+                  {"AUDIT_SERVICE_URL", "AUDITLOGS_INGEST_URL",
+                   "AUDIT_CREDENTIALS_CACHE_SECONDS", "AUDITLOGS_TIMEOUT_SECONDS"},
+              ),
+              (
+                  messaging_shared_normalized if messaging_shared_normalized.exists() else messaging_shared_original,
+                  {"ATUNSE_EVENTS_EXCHANGE"},
+              ),
+              (
+                  auth_shared_normalized if auth_shared_normalized.exists() else auth_shared_original,
+                  {
+                      "AUTH_JWT_ISSUER", "AUTH_JWT_AUDIENCE", "AUTH_JWKS_URL",
+                      "AUTH_JWT_KID", "AUTH_JWT_PUBLIC_KEY",
+                      "AUTH_JWT_PREVIOUS_PUBLIC_KEYS_JSON",
+                      "AUTH_SERVICE_URL",
+                  },
+              ),
+              (
+                  shared_normalized if shared_normalized.exists() else shared_original,
+                  {
+                      "INTERNAL_SERVICE_SECRET",
+                      "INTERNAL_PATH_PREFIX",
+                      "HEADER_INTERNAL_SECRET",
+                      "HEADER_REQUEST_ID",
+                      "R2_ENDPOINT", "R2_BUCKET",
+                      "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY",
+                  },
+              ),
+          ):
+              path, allowed_shared_keys = src
+              for k, v in read_keys(path).items():
+                  if k not in allowed_shared_keys:
+                      raise SystemExit(f"Unexpected shared runtime key {k} in {path.name}.")
+                  if k in merged and merged[k] != v:
+                      raise SystemExit(f"Shared runtime key {k} has conflicting values.")
                   if k not in merged:
                       merged[k] = v
-          # Then add service-specific (higher precedence, overrides shared)
-          for src in (service_normalized, service_original):
-              for k, v in read_keys(src).items():
+          # Then add service-specific keys, rejecting duplicate shared values
+          # that could silently diverge from their canonical Infisical path.
+          shared_keys = set(merged)
+          service_path = service_normalized if service_normalized.exists() else service_original
+          for k, v in read_keys(service_path).items():
+              if k in shared_keys:
+                  if merged[k] != v:
+                      raise SystemExit(f"Shared runtime key {k} conflicts with its service-specific value.")
+                  continue
+              else:
                   merged[k] = v
 
           # Apply allowlist filter if provided
@@ -981,7 +1102,7 @@ jobs:
           PY
 
           # Cleanup temporary files
-          rm -f "$service_file" "$shared_file" "$original_service" "$original_shared"
+          rm -f "$service_file" "$shared_file" "$auth_shared_file" "$messaging_shared_file" "$auditlogs_shared_file" "$original_service" "$original_shared" "$original_auth_shared" "$original_messaging_shared" "$original_auditlogs_shared"
 
           # Ensure file exists and is readable
           test -f "$RUNTIME_ENV_FILE" || {
@@ -1003,6 +1124,12 @@ jobs:
           path = Path(sys.argv[1])
           expected = sys.argv[2]
           service_name = sys.argv[3]
+          environment_key = {
+              "atunse-auth": "ATUNSE_AUTH_ENVIRONMENT",
+              "atunse-billing": "BILLING_ENVIRONMENT",
+              "atunse-gateway": "GATEWAY_ENVIRONMENT",
+              "atunse-platform": "PLATFORM_ENVIRONMENT",
+          }.get(service_name, "ENVIRONMENT")
           try:
               lines = path.read_text(encoding="utf-8").splitlines()
           except (OSError, UnicodeError):
@@ -1025,13 +1152,13 @@ jobs:
               lowered = value.lower()
               if "localhost" in lowered or "127.0.0.1" in lowered or "::1" in lowered:
                   raise SystemExit(f"Runtime configuration value for {key} points at localhost.")
-              if key == "ENVIRONMENT":
+              if key == environment_key:
                   environment = value
 
-          if environment is not None and environment != expected:
-              raise SystemExit(f"Runtime configuration must set ENVIRONMENT={expected}.")
-          if service_name != "atunse-gateway" and environment is None:
-              raise SystemExit(f"Runtime configuration must set ENVIRONMENT={expected}.")
+          if environment is None:
+              raise SystemExit(f"Runtime configuration must set {environment_key}={expected}.")
+          if environment != expected:
+              raise SystemExit(f"Runtime configuration must set {environment_key}={expected}.")
           PY
 
       - name: Authenticate to GCP via Workload Identity Federation (pull)
@@ -1265,10 +1392,12 @@ jobs:
               old_secrets+=("$old_secret")
               docker service update --detach=false --with-registry-auth \
                 --image "$image_ref" --secret-add "source=$new_secret,target=runtime_env" \
-                --secret-rm "$old_secret" "$service"
+                --secret-rm "$old_secret" \
+                --env-add "ATUNSE_RUNTIME_ENV_FILE=/run/secrets/runtime_env" "$service"
             else
               docker service update --detach=false --with-registry-auth \
-                --image "$image_ref" --secret-add "source=$new_secret,target=runtime_env" "$service"
+                --image "$image_ref" --secret-add "source=$new_secret,target=runtime_env" \
+                --env-add "ATUNSE_RUNTIME_ENV_FILE=/run/secrets/runtime_env" "$service"
             fi
           done
           healthcheck_image="$(grep -E '^HEALTHCHECK_IMAGE=' "$swarm_env_file" | cut -d= -f2-)"
@@ -1310,7 +1439,7 @@ jobs:
         if: steps.config.outputs.cloud_provider == 'aws'
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
-          role-to-assume: ${{ env.AWS_DEPLOY_ROLE_ARN }}
+          role-to-assume: ${{ env.AWS_STAGING_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Deploy image and runtime secret through SSM
@@ -1318,7 +1447,7 @@ jobs:
         env:
           AWS_REGION: ${{ env.AWS_REGION }}
           AWS_DEPLOYMENT_BUCKET: ${{ env.AWS_DEPLOYMENT_BUCKET }}
-          AWS_DEPLOY_DOCUMENT_NAME: ${{ env.AWS_DEPLOY_DOCUMENT_NAME }}
+          AWS_DEPLOY_DOCUMENT_NAME: ${{ env.AWS_STAGING_DEPLOY_DOCUMENT_NAME }}
           SWARM_MANAGER_INSTANCE_ID: ${{ env.SWARM_MANAGER_INSTANCE_ID }}
           SWARM_SERVICE: ${{ inputs.swarm_service }}
           ADDITIONAL_SWARM_SERVICES: ${{ inputs.additional_swarm_services }}

@@ -19,10 +19,10 @@ are the GitHub settings.
 ```bash
 terraform output registry_hostname   # -> Infisical AWS_REGISTRY
 terraform output aws_push_role_arn   # -> Infisical AWS_PUSH_ROLE_ARN
-terraform output aws_staging_deploy_role_arn # -> staging AWS_DEPLOY_ROLE_ARN
+terraform output aws_staging_deploy_role_arn # -> staging AWS_STAGING_DEPLOY_ROLE_ARN
 terraform output aws_production_deploy_role_arn # -> prod AWS_DEPLOY_ROLE_ARN
 terraform output aws_deployment_bucket_name # -> Infisical AWS_DEPLOYMENT_BUCKET
-terraform output aws_staging_deployment_document_name # -> staging AWS_DEPLOY_DOCUMENT_NAME
+terraform output aws_staging_deployment_document_name # -> staging AWS_STAGING_DEPLOY_DOCUMENT_NAME
 terraform output aws_production_deployment_document_name # -> prod AWS_DEPLOY_DOCUMENT_NAME
 terraform output swarm_manager_instance_id  # -> Infisical SWARM_MANAGER_INSTANCE_ID
 ```
@@ -212,16 +212,22 @@ environment and `PRODUCTION_INFRA_ENABLED` to `prod`, both at
 manually change them in Infisical. The deployment workflow skips an
 environment whose infrastructure flag is `false`. Enable the corresponding
 workers through the reviewed Terraform configuration and apply it before
-expecting deployments to run.
+expecting deployments to run. Staging requires the flag to exist and be
+exactly `true` or `false` (otherwise the workflow fails); production only
+deploys when its flag is exactly `true` and otherwise skips.
 
-### Infisical `/shared/infra/deploy`, both environments
+### Infisical `/shared/infra`, both environments
+
+The deployment workflows export this path recursively. Staging-specific role
+and document values may be stored directly here as `AWS_STAGING_*`; production
+continues to use `AWS_DEPLOY_ROLE_ARN` and `AWS_DEPLOY_DOCUMENT_NAME`.
 
 ```
 CLOUD_PROVIDER, IMAGE_ARCH                          <- entered by hand, section 1
 AWS_REGION, AWS_REGISTRY,
 AWS_PUSH_ROLE_ARN,
-AWS_DEPLOY_ROLE_ARN, AWS_DEPLOYMENT_BUCKET,
-AWS_DEPLOY_DOCUMENT_NAME,
+AWS_STAGING_DEPLOY_ROLE_ARN, AWS_STAGING_DEPLOY_DOCUMENT_NAME (staging),
+AWS_DEPLOY_ROLE_ARN, AWS_DEPLOYMENT_BUCKET, AWS_DEPLOY_DOCUMENT_NAME (production),
 SWARM_MANAGER_INSTANCE_ID                           <- entered by hand from Terraform outputs (aws)
 GCP_PROJECT, GCP_REGISTRY, GCP_REPOSITORY,
 GCP_WORKLOAD_IDENTITY_PROVIDER,
