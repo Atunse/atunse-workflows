@@ -931,10 +931,12 @@ jobs:
               Path(output_path).write_text("\n".join(normalized) + "\n", encoding="utf-8")
 
           workspace = os.environ["GITHUB_WORKSPACE_PATH"]
-          normalize_file(
-              f"{workspace}/atunse-runtime-service.env",
-              f"{workspace}/atunse-runtime-service-normalized.env"
-          )
+          service_path = f"{workspace}/atunse-runtime-service.env"
+          if Path(service_path).exists():
+              normalize_file(
+                  service_path,
+                  f"{workspace}/atunse-runtime-service-normalized.env"
+              )
           shared_path = f"{workspace}/atunse-runtime-shared.env"
           if Path(shared_path).exists():
               normalize_file(
