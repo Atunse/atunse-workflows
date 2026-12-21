@@ -81,6 +81,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  ci:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.merged == true &&
+       github.base_ref == 'main' &&
+       startsWith(github.head_ref, 'release/')) ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == 'refs/heads/main')
+    name: Validate candidate before production promotion
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/reusable-ci.yml
+    with:
+      service_name: ${{ inputs.service_name }}
+      language: ${{ inputs.language }}
+      test_runner: ${{ inputs.test_runner }}
+      test_settings_module: ${{ inputs.test_settings_module }}
+      skip_integration_tests: ${{ inputs.skip_integration_tests }}
+      validate_container: false
+
   check-production-infra:
     if: >-
       (github.event_name == 'pull_request' &&
@@ -163,7 +184,7 @@ jobs:
     name: Promote and scan ${{ inputs.service_name }} for production
     runs-on: ubuntu-latest
     environment: production
-    needs: check-production-infra
+    needs: [ci, check-production-infra]
     permissions:
       contents: read
       id-token: write
@@ -194,6 +215,23 @@ jobs:
             terraform/scripts/resolve_container_image.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
+
+      - name: Clone atunse-contracts for Go services
+        if: inputs.language == 'go'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Atunse/atunse-contracts
+          ref: main
+          path: atunse-contracts
+
+      - name: Update go.mod to use local contracts
+        if: inputs.language == 'go'
+        run: |
+          if [ -f go.mod ]; then
+            # Replace the local development path with CI path
+            sed -i 's|replace atunse-contracts => ../atunse-contracts/gen/go|replace atunse-contracts => ./atunse-contracts/gen/go|' go.mod
+            go mod download
+          fi
 
       - name: Resolve and validate canonical image name
         id: image_inventory

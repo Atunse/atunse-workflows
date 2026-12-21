@@ -98,6 +98,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  ci:
+    if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main' && !startsWith(github.head_ref, 'release/')
+    name: Validate candidate before staging deployment
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/reusable-ci.yml
+    with:
+      service_name: ${{ inputs.service_name }}
+      language: ${{ inputs.language }}
+      test_runner: ${{ inputs.test_runner }}
+      test_settings_module: ${{ inputs.test_settings_module }}
+      skip_integration_tests: ${{ inputs.skip_integration_tests }}
+      validate_container: false
+
   check-staging-infra:
     if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main' && !startsWith(github.head_ref, 'release/')
     name: Check whether staging infrastructure is provisioned
@@ -150,7 +165,7 @@ jobs:
     name: Build and scan ${{ inputs.service_name }} for staging
     runs-on: ubuntu-latest
     environment: staging
-    needs: check-staging-infra
+    needs: [ci, check-staging-infra]
     permissions:
       contents: read
       id-token: write
@@ -468,6 +483,23 @@ jobs:
           }
           echo "digest=$image_digest" >> "$GITHUB_OUTPUT"
           echo "Found the immutable image for this commit; reusing it."
+
+      - name: Clone atunse-contracts for Go services
+        if: inputs.language == 'go'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Atunse/atunse-contracts
+          ref: main
+          path: atunse-contracts
+
+      - name: Update go.mod to use local contracts
+        if: inputs.language == 'go'
+        run: |
+          if [ -f go.mod ]; then
+            # Replace the local development path with CI path
+            sed -i 's|replace atunse-contracts => ../atunse-contracts/gen/go|replace atunse-contracts => ./atunse-contracts/gen/go|' go.mod
+            go mod download
+          fi
 
       - name: Build and publish immutable staging image
         id: build
