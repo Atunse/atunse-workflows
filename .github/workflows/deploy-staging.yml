@@ -496,13 +496,15 @@ jobs:
         if: inputs.language == 'go'
         run: |
           if [ -f go.mod ]; then
-            # Remove the local development replace directive first
-            go mod edit -dropreplace=atunse-contracts || true
-            # Add the CI replace directive
-            go mod edit -replace=atunse-contracts@v0.0.0=./atunse-contracts/gen/go
+            # Remove any existing replace directive
+            go mod edit -dropreplace=github.com/Atunse/atunse-contracts/gen/go || true
+            # Add replace directive to use checked-out contracts (latest main)
+            go mod edit -replace=github.com/Atunse/atunse-contracts/gen/go=./atunse-contracts/gen/go
+            # Set to latest main commit
+            go get github.com/Atunse/atunse-contracts/gen/go@main
+            go mod tidy
             # Verify the replace directive was added
             cat go.mod
-            go mod download
           fi
 
       - name: Build and publish immutable staging image

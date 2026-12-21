@@ -36,6 +36,7 @@ Commands (created in the first milestone; every milestone must leave them green)
 10. Development uses real cloud services in dev or test mode (for example a Cloudflare R2 dev bucket, a payment sandbox), not local stand-ins. Only pure unit tests may use in-memory fakes of an interface.
 11. Do not add a dependency you cannot explain; pin versions; do not invent provider API behavior (verify in current docs, record open questions).
 12. Write an ADR for decisions that are costly to reverse. Update `STATUS.md` and `TASKS.md` after each milestone.
+13. **atunse-contracts workflow**: When updating protobuf or OpenAPI contracts in atunse-contracts, first push changes to the `main` branch of the GitHub repository. Backends and frontends that consume atunse-contracts must use the online GitHub repository (`Atunse/atunse-contracts@main`) for CI/CD builds, not local workspace paths. Local development may use workspace paths for testing, but production builds always fetch from the remote repository.
 
 ## Definition of done (any change)
 Tests pass; lint and type checks pass; no secrets in code, logs or prompts; interfaces documented; `STATUS.md` and `TASKS.md` updated; for security-relevant code, the checks in `../atunse-docs/SECURITY.md` are considered.
