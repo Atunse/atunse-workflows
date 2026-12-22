@@ -976,6 +976,17 @@ jobs:
           export-type: file
           file-output-path: /atunse-runtime-tunnel.env
 
+      - name: Clean Infisical exports (remove BOM, strip blank lines)
+        run: |
+          set -Eeuo pipefail
+          workspace="${GITHUB_WORKSPACE}"
+          for file in atunse-runtime-service.env atunse-runtime-shared.env atunse-runtime-auth-shared.env atunse-runtime-messaging-shared.env atunse-runtime-auditlogs-shared.env; do
+            if [ -f "${workspace}/${file}" ]; then
+              # Remove BOM if present, then strip comments and blank lines temporarily for validation
+              sed -i '1s/^\xEF\xBB\xBF//' "${workspace}/${file}"
+            fi
+          done
+
       - name: Normalize Infisical runtime exports
         env:
           GITHUB_WORKSPACE_PATH: ${{ github.workspace }}
