@@ -492,6 +492,14 @@ jobs:
           ref: main
           path: atunse-contracts
 
+      - name: Clone atunse-contracts for Python services
+        if: inputs.language == 'python'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Atunse/atunse-contracts
+          ref: main
+          path: atunse-contracts
+
       - name: Update go.mod to use local contracts
         if: inputs.language == 'go'
         run: |
@@ -505,6 +513,15 @@ jobs:
             go mod tidy
             # Verify the replace directive was added
             cat go.mod
+          fi
+
+      - name: Update pyproject.toml to use local contracts for Python services
+        if: inputs.language == 'python'
+        run: |
+          if [ -f pyproject.toml ]; then
+            sed -i 's|../atunse-contracts/gen/python|atunse-contracts/gen/python|g' pyproject.toml
+            uv lock
+            cat pyproject.toml
           fi
 
       - name: Build and publish immutable staging image
