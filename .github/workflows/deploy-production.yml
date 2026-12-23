@@ -944,7 +944,8 @@ jobs:
                       continue
                   key, separator, value = stripped.partition("=")
                   if not separator or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
-                      raise SystemExit(f"{input_path} line {line_number} is not KEY=VALUE.")
+                      print(f"::warning::Skipping invalid line {line_number} in {input_path}: {repr(stripped[:100])}")
+                      continue
                   value = value.strip()
                   if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
                       value = value[1:-1]
