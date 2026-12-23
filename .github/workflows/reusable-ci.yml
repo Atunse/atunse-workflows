@@ -192,6 +192,11 @@ jobs:
             cat go.mod
           fi
 
+      - name: Install uv for Python services
+        if: inputs.language == 'python'
+        run: |
+          pip install uv
+
       - name: Update pyproject.toml to use local contracts for Python services
         if: inputs.language == 'python'
         run: |
