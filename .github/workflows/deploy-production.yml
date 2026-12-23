@@ -224,13 +224,13 @@ jobs:
       release_commit: ${{ steps.release.outputs.commit }}
     steps:
       - name: Check out release branch candidate
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.release_commit }}
           fetch-depth: 0
 
       - name: Check out the private container image inventory
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Atunse/atunse-infra
           ref: main
@@ -245,7 +245,7 @@ jobs:
 
       - name: Clone atunse-contracts for Go services
         if: inputs.language == 'go'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Atunse/atunse-contracts
           ref: main
@@ -253,7 +253,7 @@ jobs:
 
       - name: Clone atunse-contracts for Python services
         if: inputs.language == 'python'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Atunse/atunse-contracts
           ref: main
