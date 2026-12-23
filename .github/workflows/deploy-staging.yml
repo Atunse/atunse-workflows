@@ -961,13 +961,10 @@ jobs:
           export-type: file
           file-output-path: /atunse-runtime-auditlogs-shared.env
 
-      # Cloudflare Tunnel connector config lives outside every service's
-      # runtime secret on purpose: it is shared stack infrastructure, fetched
-      # into its own file and passed to the manager through the deployment
-      # context's extra_services field. A missing folder or token only skips
-      # the ensure step - it must never block a service deploy.
+      # Cloudflare Tunnel config is shared stack infrastructure. Terraform
+      # writes the staging token; the immutable image reference is configured
+      # in the same staging Infisical folder.
       - name: Fetch Cloudflare tunnel config from Infisical using OIDC
-        continue-on-error: true
         uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
         with:
           method: oidc
@@ -1661,42 +1658,39 @@ jobs:
             exit 1
           fi
 
-          # Optional shared infrastructure extras carried in the deployment
-          # context. Today only the Cloudflare Tunnel connector: its token and
-          # image come from Infisical /shared/integrations/cloudflare-tunnel
-          # (CLOUDFLARE_TUNNEL_TOKEN, optional CLOUDFLARED_IMAGE). Anything
-          # missing or malformed skips the ensure - the service deploy itself
-          # must never fail because shared infra config is absent.
+          # Keep the staging tunnel on its own network and bind it only to
+          # staging nodes. Its token and immutable image are environment-scoped.
           extra_services_json="[]"
-          if [[ -s "$TUNNEL_ENV_FILE" ]]; then
-            tunnel_token="$(sed -n "s/^CLOUDFLARE_TUNNEL_TOKEN=//p" "$TUNNEL_ENV_FILE" | head -n 1)"
-            tunnel_token="${tunnel_token%\"}"; tunnel_token="${tunnel_token#\"}"
-            tunnel_token="${tunnel_token%\'}"; tunnel_token="${tunnel_token#\'}"
-            tunnel_image="$(sed -n "s/^CLOUDFLARED_IMAGE=//p" "$TUNNEL_ENV_FILE" | head -n 1)"
-            tunnel_image="${tunnel_image%\"}"; tunnel_image="${tunnel_image#\"}"
-            tunnel_image="${tunnel_image%\'}"; tunnel_image="${tunnel_image#\'}"
-            tunnel_image="${tunnel_image:-cloudflare/cloudflared:2026.10.7}"
-            if [[ ${#tunnel_token} -ge 50 && ${#tunnel_token} -le 8192 && \
-                  "$tunnel_token" != *[[:space:]]* && \
-                  "$tunnel_image" =~ ^[A-Za-z0-9][A-Za-z0-9./:_-]{0,255}(@sha256:[a-f0-9]{64}|:[A-Za-z0-9._-]{1,128})$ ]]; then
-              extra_services_json="$(jq -cn \
-                --arg token "$tunnel_token" --arg image "$tunnel_image" \
-                --arg network "$SWARM_DOCKER_NETWORK" \
-                '[{
-                  name: "atunse-staging_cloudflare-tunnel",
-                  image: $image,
-                  command: ["tunnel", "--no-autoupdate", "run", "--token-file", "/run/secrets/tunnel_token"],
-                  network: $network,
-                  mode: "global",
-                  secret: {name: "atunse-staging-cloudflare-tunnel-token", target: "tunnel_token", value: $token},
-                  constraints: ["node.labels.env == staging"],
-                  resources: {limit_cpus: "0.1", limit_memory: "128M", reservation_cpus: "0.02", reservation_memory: "32M"},
-                  env_file: {CLOUDFLARED_IMAGE: $image, CLOUDFLARE_TUNNEL_RUNTIME_SECRET: "atunse-staging-cloudflare-tunnel-token"}
-                }]')"
-            else
-              echo "::notice::Cloudflare tunnel config in Infisical is missing or invalid; skipping extra_services for this deploy."
-            fi
+          test -s "$TUNNEL_ENV_FILE" || {
+            echo "::error::Infisical did not produce the staging Cloudflare tunnel configuration file."
+            exit 1
+          }
+          tunnel_token="$(sed -n "s/^CLOUDFLARE_TUNNEL_TOKEN=//p" "$TUNNEL_ENV_FILE" | head -n 1)"
+          tunnel_token="${tunnel_token%\"}"; tunnel_token="${tunnel_token#\"}"
+          tunnel_token="${tunnel_token%\'}"; tunnel_token="${tunnel_token#\'}"
+          tunnel_image="$(sed -n "s/^CLOUDFLARED_IMAGE=//p" "$TUNNEL_ENV_FILE" | head -n 1)"
+          tunnel_image="${tunnel_image%\"}"; tunnel_image="${tunnel_image#\"}"
+          tunnel_image="${tunnel_image%\'}"; tunnel_image="${tunnel_image#\'}"
+          if [[ ${#tunnel_token} -lt 50 || ${#tunnel_token} -gt 8192 || \
+                "$tunnel_token" == *[[:space:]]* || \
+                ! "$tunnel_image" =~ ^[A-Za-z0-9][A-Za-z0-9./:_-]{0,255}@sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Staging Cloudflare tunnel config must contain a valid token and a digest-pinned CLOUDFLARED_IMAGE."
+            exit 1
           fi
+          extra_services_json="$(jq -cn \
+            --arg token "$tunnel_token" --arg image "$tunnel_image" \
+            --arg network "$SWARM_DOCKER_NETWORK" \
+            '[{
+              name: "atunse-staging_cloudflare-tunnel",
+              image: $image,
+              command: ["tunnel", "--no-autoupdate", "run", "--token-file", "/run/secrets/tunnel_token"],
+              network: $network,
+              mode: "global",
+              secret: {name: "atunse-staging-cloudflare-tunnel-token", target: "tunnel_token", value: $token},
+              constraints: ["node.labels.env == staging"],
+              resources: {limit_cpus: "0.1", limit_memory: "128M", reservation_cpus: "0.02", reservation_memory: "32M"},
+              env_file: {CLOUDFLARED_IMAGE: $image, CLOUDFLARE_TUNNEL_RUNTIME_SECRET: "atunse-staging-cloudflare-tunnel-token"}
+            }]')"
 
           workdir="$(mktemp -d "$RUNNER_TEMP/atunse-ssm.XXXXXX")"
           object_key="deploy/${DEPLOY_ENVIRONMENT}/${GITHUB_REPOSITORY}/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/${MERGE_COMMIT_SHA}"

@@ -12,6 +12,21 @@ on:
       service_name:
         required: true
         type: string
+      language:
+        required: true
+        type: string
+      test_runner:
+        required: false
+        type: string
+        default: pytest
+      test_settings_module:
+        required: false
+        type: string
+        default: ""
+      skip_integration_tests:
+        required: false
+        type: boolean
+        default: false
       swarm_service:
         required: true
         type: string
@@ -141,12 +156,23 @@ jobs:
         id: check
         run: |
           set -Eeuo pipefail
-          if [[ "${PRODUCTION_INFRA_ENABLED:-}" == "true" ]]; then
-            echo "decision=deploy" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::Production Swarm infrastructure is not currently provisioned (atunse-infra's production_worker_enabled is off) - skipping the production deployment for ${{ inputs.service_name }}."
-            echo "decision=skip" >> "$GITHUB_OUTPUT"
+          if [[ ! -v PRODUCTION_INFRA_ENABLED ]]; then
+            echo "::error::PRODUCTION_INFRA_ENABLED is missing from Infisical /shared/infra in the prod environment."
+            exit 1
           fi
+          case "$PRODUCTION_INFRA_ENABLED" in
+            true)
+              echo "decision=deploy" >> "$GITHUB_OUTPUT"
+              ;;
+            false)
+              echo "::notice::Production Swarm infrastructure is not currently provisioned (PRODUCTION_INFRA_ENABLED is false in Infisical) - skipping the production deployment for ${{ inputs.service_name }}."
+              echo "decision=skip" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::PRODUCTION_INFRA_ENABLED in Infisical must be exactly true or false."
+              exit 1
+              ;;
+          esac
 
       # Stopgap for GitHub's native Environment "Required reviewers" rule not
       # being available on this plan for private repos (confirmed 2026-10-27
@@ -923,6 +949,20 @@ jobs:
           export-type: file
           file-output-path: /atunse-runtime-auditlogs-shared.env
 
+      - name: Fetch production Cloudflare tunnel config from Infisical using OIDC
+        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          domain: ${{ vars.INFISICAL_DOMAIN }}
+          env-slug: prod
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          secret-path: /shared/integrations/cloudflare-tunnel
+          recursive: false
+          export-type: file
+          file-output-path: /atunse-runtime-tunnel.env
+
 
 
       - name: Normalize Infisical runtime exports
@@ -1459,6 +1499,7 @@ jobs:
           ADDITIONAL_SERVICE_COMMANDS: ${{ inputs.additional_service_commands }}
           IMAGE_REF: ${{ steps.image_ref.outputs.image_ref }}
           RUNTIME_ENV_FILE: ${{ github.workspace }}/atunse-runtime.env
+          TUNNEL_ENV_FILE: ${{ github.workspace }}/atunse-runtime-tunnel.env
           SWARM_ENV_FILE: ${{ env.SWARM_PROD_ENV_FILE }}
           SWARM_DOCKER_NETWORK: ${{ env.SWARM_PROD_NETWORK }}
           HEALTHCHECK_IMAGE: ${{ env.HEALTHCHECK_IMAGE }}
@@ -1540,6 +1581,36 @@ jobs:
             exit 1
           fi
 
+          test -s "$TUNNEL_ENV_FILE" || {
+            echo "::error::Infisical did not produce the production Cloudflare tunnel configuration file."
+            exit 1
+          }
+          tunnel_token="$(sed -n "s/^CLOUDFLARE_TUNNEL_TOKEN=//p" "$TUNNEL_ENV_FILE" | head -n 1)"
+          tunnel_token="${tunnel_token%\"}"; tunnel_token="${tunnel_token#\"}"
+          tunnel_token="${tunnel_token%\'}"; tunnel_token="${tunnel_token#\'}"
+          tunnel_image="$(sed -n "s/^CLOUDFLARED_IMAGE=//p" "$TUNNEL_ENV_FILE" | head -n 1)"
+          tunnel_image="${tunnel_image%\"}"; tunnel_image="${tunnel_image#\"}"
+          tunnel_image="${tunnel_image%\'}"; tunnel_image="${tunnel_image#\'}"
+          if [[ ${#tunnel_token} -lt 50 || ${#tunnel_token} -gt 8192 || \
+                "$tunnel_token" == *[[:space:]]* || \
+                ! "$tunnel_image" =~ ^[A-Za-z0-9][A-Za-z0-9./:_-]{0,255}@sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Production Cloudflare tunnel config must contain a valid token and a digest-pinned CLOUDFLARED_IMAGE."
+            exit 1
+          fi
+          extra_services_json="$(jq -cn \
+            --arg token "$tunnel_token" --arg image "$tunnel_image" \
+            --arg network "$SWARM_DOCKER_NETWORK" \
+            '[{
+              name: "atunse_cloudflare-tunnel",
+              image: $image,
+              command: ["tunnel", "--no-autoupdate", "run", "--token-file", "/run/secrets/tunnel_token"],
+              network: $network,
+              mode: "global",
+              secret: {name: "atunse-production-cloudflare-tunnel-token", target: "tunnel_token", value: $token},
+              constraints: ["node.role == worker"],
+              env_file: {CLOUDFLARED_IMAGE: $image, CLOUDFLARE_TUNNEL_RUNTIME_SECRET: "atunse-production-cloudflare-tunnel-token"}
+            }]')"
+
           workdir="$(mktemp -d "$RUNNER_TEMP/atunse-ssm.XXXXXX")"
           object_key="deploy/${DEPLOY_ENVIRONMENT}/${GITHUB_REPOSITORY}/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/${GITHUB_SHA}"
           object_uploaded=false
@@ -1547,7 +1618,7 @@ jobs:
             status=$?
             trap - EXIT
             rm -rf -- "$workdir"
-            rm -f -- "$RUNTIME_ENV_FILE"
+            rm -f -- "$RUNTIME_ENV_FILE" "$TUNNEL_ENV_FILE"
             if [[ "$object_uploaded" == true ]]; then
               for suffix in context.json runtime.env; do
                 if ! aws s3 rm "s3://${AWS_DEPLOYMENT_BUCKET}/${object_key}.${suffix}" --region "$AWS_REGION" --only-show-errors; then
@@ -1582,7 +1653,8 @@ jobs:
             --arg service "$SWARM_SERVICE" \
             --arg additional "$ADDITIONAL_SWARM_SERVICES" \
             --arg environment "$DEPLOY_ENVIRONMENT" \
-            '{swarm_env_file:$swarm_env_file,healthcheck_image:$healthcheck_image,image_ref:$image_ref,secret_variable:$secret_variable,image_variable:$image_variable,healthcheck_url:$healthcheck_url,migration_commands:($migration_commands|fromjson),additional_service_commands:($additional_service_commands|fromjson),registry:$registry,region:$region,docker_network:$docker_network,environment:$environment,secret_name:$secret_name,update:{parallelism:1,delay:"10s",failure_action:"rollback",monitor:"30s",order:"stop-first"},services:([$service]+($additional|split("\n")|map(select(length>0))))}' \
+            --argjson extra_services "$extra_services_json" \
+            '{swarm_env_file:$swarm_env_file,healthcheck_image:$healthcheck_image,image_ref:$image_ref,secret_variable:$secret_variable,image_variable:$image_variable,healthcheck_url:$healthcheck_url,migration_commands:($migration_commands|fromjson),additional_service_commands:($additional_service_commands|fromjson),registry:$registry,region:$region,docker_network:$docker_network,environment:$environment,secret_name:$secret_name,extra_services:$extra_services,update:{parallelism:1,delay:"10s",failure_action:"rollback",monitor:"30s",order:"stop-first"},services:([$service]+($additional|split("\n")|map(select(length>0))))}' \
             > "$workdir/context.json"
           install -m 600 "$RUNTIME_ENV_FILE" "$workdir/runtime.env"
           aws s3 cp "$workdir/context.json" "s3://${AWS_DEPLOYMENT_BUCKET}/${object_key}.context.json" \
