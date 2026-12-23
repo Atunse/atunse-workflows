@@ -511,7 +511,7 @@ jobs:
       - name: Authenticate to GCP via Workload Identity Federation (push)
         if: steps.config.outputs.cloud_provider == 'gcp'
         id: gcp_auth_push
-        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ env.GCP_PUSH_SERVICE_ACCOUNT }}
@@ -1212,7 +1212,7 @@ jobs:
       - name: Authenticate to GCP via Workload Identity Federation (pull)
         if: steps.config.outputs.cloud_provider == 'gcp'
         id: gcp_auth_pull
-        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ env.GCP_PULL_SERVICE_ACCOUNT }}
