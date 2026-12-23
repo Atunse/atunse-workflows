@@ -403,7 +403,7 @@ jobs:
 
       - name: Authenticate to AWS via GitHub OIDC (push)
         if: steps.config.outputs.cloud_provider == 'aws'
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ env.AWS_PUSH_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
@@ -835,7 +835,7 @@ jobs:
       # subject to that blanking.
       - name: Authenticate to AWS for the image digest lookup
         if: steps.config.outputs.cloud_provider == 'aws'
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ env.AWS_PUSH_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
@@ -1501,7 +1501,7 @@ jobs:
 
       - name: Assume AWS SSM deployment role
         if: steps.config.outputs.cloud_provider == 'aws'
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ env.AWS_STAGING_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
