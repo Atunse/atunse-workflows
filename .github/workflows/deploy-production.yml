@@ -936,7 +936,7 @@ jobs:
 
           def normalize_file(input_path, output_path):
               """Convert Infisical KEY='value' format to KEY=value format."""
-              content = Path(input_path).read_text(encoding="utf-8")
+              content = Path(input_path).read_text(encoding="utf-8-sig")  # -sig to strip BOM
               normalized = []
               for line_number, line in enumerate(content.splitlines(), start=1):
                   stripped = line.strip()
