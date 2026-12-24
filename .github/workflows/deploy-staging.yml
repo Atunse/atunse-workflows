@@ -99,6 +99,7 @@ concurrency:
  
 jobs:
   ci:
+    timeout-minutes: 20
     if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main' && !startsWith(github.head_ref, 'release/')
     name: Validate candidate before staging deployment
     permissions:
@@ -114,6 +115,7 @@ jobs:
       validate_container: false
 
   check-staging-infra:
+    timeout-minutes: 20
     if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main' && !startsWith(github.head_ref, 'release/')
     name: Check whether staging infrastructure is provisioned
     runs-on: ubuntu-latest
@@ -161,6 +163,7 @@ jobs:
           esac
 
   build-scan:
+    timeout-minutes: 20
     if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main' && !startsWith(github.head_ref, 'release/') && needs.check-staging-infra.outputs.decision == 'deploy'
     name: Build and scan ${{ inputs.service_name }} for staging
     runs-on: ubuntu-latest
@@ -650,6 +653,7 @@ jobs:
           cache: true
 
   deploy:
+    timeout-minutes: 20
     if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main' && !startsWith(github.head_ref, 'release/') && needs.check-staging-infra.outputs.decision == 'deploy' && needs.build-scan.result == 'success'
     name: Deploy ${{ inputs.service_name }} to staging
     runs-on: ubuntu-latest

@@ -97,6 +97,7 @@ concurrency:
 
 jobs:
   ci:
+    timeout-minutes: 20
     if: >-
       (github.event_name == 'pull_request' &&
        github.event.pull_request.merged == true &&
@@ -118,6 +119,7 @@ jobs:
       validate_container: false
 
   check-production-infra:
+    timeout-minutes: 20
     if: >-
       (github.event_name == 'pull_request' &&
        github.event.pull_request.merged == true &&
@@ -198,6 +200,7 @@ jobs:
           fi
 
   promote-and-scan:
+    timeout-minutes: 20
     if: >-
       ((github.event_name == 'pull_request' &&
         github.event.pull_request.merged == true &&
@@ -637,6 +640,7 @@ jobs:
           fi
 
   deploy:
+    timeout-minutes: 20
     if: >-
       ((github.event_name == 'pull_request' &&
         github.event.pull_request.merged == true &&
