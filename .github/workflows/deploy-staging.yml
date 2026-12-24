@@ -99,7 +99,6 @@ concurrency:
  
 jobs:
   ci:
-    timeout-minutes: 20
     if: github.event.pull_request.merged == true && github.base_ref == 'staging' && github.head_ref != 'staging' && github.head_ref != 'main' && !startsWith(github.head_ref, 'release/')
     name: Validate candidate before staging deployment
     permissions:
