@@ -87,7 +87,7 @@ jobs:
 
       - name: Load non-secret service config from Infisical
         if: inputs.infisical_path != ''
-        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785
+        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d
         with:
           method: oidc
           identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
@@ -146,7 +146,7 @@ jobs:
 
       - name: Load dedicated Media CI R2 test configuration
         if: inputs.service_name == 'atunse-media' && vars.CI_SKIP_TESTS != 'true'
-        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785
+        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d
         with:
           method: oidc
           identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}

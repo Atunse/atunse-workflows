@@ -147,7 +147,7 @@ jobs:
       gate_decision: ${{ steps.gate.outputs.decision }}
     steps:
       - name: Fetch production infra availability from Infisical
-        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
         with:
           method: oidc
           identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
@@ -364,7 +364,7 @@ jobs:
       # The action exports them as masked runtime environment variables;
       # they are not added to GitHub's vars or secrets settings.
       - name: Fetch shared deploy/swarm configuration from Infisical
-        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
         with:
           method: oidc
           identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
@@ -674,7 +674,7 @@ jobs:
       # This job re-fetches them because environment variables exported via
       # $GITHUB_ENV do not carry over between jobs.
       - name: Fetch shared deploy/swarm configuration from Infisical
-        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
         with:
           method: oidc
           identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
@@ -883,7 +883,7 @@ jobs:
       # vars or secrets settings.
       - name: Fetch production configuration from Infisical using OIDC
         if: inputs.infisical_path != ''
-        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
         with:
           method: oidc
           identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
@@ -905,7 +905,7 @@ jobs:
 
       - name: Fetch shared production secrets from Infisical using OIDC
         if: inputs.shared_infisical_path != ''
-        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
         with:
           method: oidc
           identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
@@ -920,7 +920,7 @@ jobs:
 
       - name: Fetch shared Auth contract from Infisical using OIDC
         if: inputs.shared_auth_path != ''
-        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
         with:
           method: oidc
           identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
@@ -935,7 +935,7 @@ jobs:
 
       - name: Fetch shared messaging settings from Infisical using OIDC
         if: inputs.shared_messaging_path != ''
-        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
         with:
           method: oidc
           identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
@@ -950,7 +950,7 @@ jobs:
 
       - name: Fetch shared AuditLogs producer settings from Infisical using OIDC
         if: inputs.shared_auditlogs_path != ''
-        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
         with:
           method: oidc
           identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
@@ -965,7 +965,7 @@ jobs:
 
       - name: Fetch shared core runtime contract from Infisical using OIDC
         if: inputs.shared_core_path != ''
-        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
         with:
           method: oidc
           identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
@@ -980,7 +980,7 @@ jobs:
 
       - name: Fetch shared integrations settings from Infisical using OIDC
         if: inputs.shared_integrations_path != ''
-        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
         with:
           method: oidc
           identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
@@ -994,7 +994,7 @@ jobs:
           file-output-path: /atunse-runtime-integrations-shared.env
 
       - name: Fetch production Cloudflare tunnel config from Infisical using OIDC
-        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
         with:
           method: oidc
           identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
