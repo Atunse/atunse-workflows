@@ -49,6 +49,16 @@ on:
         type: string
         default: ""
         description: Shared AuditLogs producer settings path to export (e.g., /shared/services/auditlogs).
+      shared_core_path:
+        required: false
+        type: string
+        default: "/shared/core"
+        description: Shared core runtime contract path to export (e.g., /shared/core).
+      shared_integrations_path:
+        required: false
+        type: string
+        default: ""
+        description: Shared third-party integrations path to export (e.g., /shared/integrations/cloudflare). Leave empty if the service has no integration secrets.
       runtime_env_allowlist:
         required: false
         type: string
@@ -965,6 +975,36 @@ jobs:
           export-type: file
           file-output-path: /atunse-runtime-auditlogs-shared.env
 
+      - name: Fetch shared core runtime contract from Infisical using OIDC
+        if: inputs.shared_core_path != ''
+        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          domain: ${{ vars.INFISICAL_DOMAIN }}
+          env-slug: staging
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          secret-path: ${{ inputs.shared_core_path }}
+          recursive: true
+          export-type: file
+          file-output-path: /atunse-runtime-core-shared.env
+
+      - name: Fetch shared integrations settings from Infisical using OIDC
+        if: inputs.shared_integrations_path != ''
+        uses: Infisical/secrets-action@8a06c1bdcd5b8635d510c52d4b57a92c1ccef785 # v1.0.9
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          oidc-audience: ${{ vars.INFISICAL_OIDC_AUDIENCE }}
+          domain: ${{ vars.INFISICAL_DOMAIN }}
+          env-slug: staging
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          secret-path: ${{ inputs.shared_integrations_path }}
+          recursive: true
+          export-type: file
+          file-output-path: /atunse-runtime-integrations-shared.env
+
       # Cloudflare Tunnel config is shared stack infrastructure. Terraform
       # writes the staging token; the immutable image reference is configured
       # in the same staging Infisical folder.
@@ -1045,6 +1085,18 @@ jobs:
                   auditlogs_shared_path,
                   f"{workspace}/atunse-runtime-auditlogs-shared-normalized.env"
               )
+          core_shared_path = f"{workspace}/atunse-runtime-core-shared.env"
+          if Path(core_shared_path).exists():
+              normalize_file(
+                  core_shared_path,
+                  f"{workspace}/atunse-runtime-core-shared-normalized.env"
+              )
+          integrations_shared_path = f"{workspace}/atunse-runtime-integrations-shared.env"
+          if Path(integrations_shared_path).exists():
+              normalize_file(
+                  integrations_shared_path,
+                  f"{workspace}/atunse-runtime-integrations-shared-normalized.env"
+              )
           print("Infisical exports normalized successfully")
           PY
 
@@ -1060,14 +1112,18 @@ jobs:
           auth_shared_file="${workspace}/atunse-runtime-auth-shared-normalized.env"
           messaging_shared_file="${workspace}/atunse-runtime-messaging-shared-normalized.env"
           auditlogs_shared_file="${workspace}/atunse-runtime-auditlogs-shared-normalized.env"
+          core_shared_file="${workspace}/atunse-runtime-core-shared-normalized.env"
+          integrations_shared_file="${workspace}/atunse-runtime-integrations-shared-normalized.env"
           original_service="${workspace}/atunse-runtime-service.env"
           original_shared="${workspace}/atunse-runtime-shared.env"
           original_auth_shared="${workspace}/atunse-runtime-auth-shared.env"
           original_messaging_shared="${workspace}/atunse-runtime-messaging-shared.env"
           original_auditlogs_shared="${workspace}/atunse-runtime-auditlogs-shared.env"
+          original_core_shared="${workspace}/atunse-runtime-core-shared.env"
+          original_integrations_shared="${workspace}/atunse-runtime-integrations-shared.env"
 
           # Shared contract values are authoritative; service-only keys are added afterward.
-          python3 - "$RUNTIME_ENV_FILE" "$service_file" "$shared_file" "$auth_shared_file" "$messaging_shared_file" "$auditlogs_shared_file" "$original_service" "$original_shared" "$original_auth_shared" "$original_messaging_shared" "$original_auditlogs_shared" "$RUNTIME_ENV_ALLOWLIST" <<'PY'
+          python3 - "$RUNTIME_ENV_FILE" "$service_file" "$shared_file" "$auth_shared_file" "$messaging_shared_file" "$auditlogs_shared_file" "$original_service" "$original_shared" "$original_auth_shared" "$original_messaging_shared" "$original_auditlogs_shared" "$RUNTIME_ENV_ALLOWLIST" "$core_shared_file" "$original_core_shared" "$integrations_shared_file" "$original_integrations_shared" <<'PY'
           import sys
           from pathlib import Path
 
@@ -1083,6 +1139,10 @@ jobs:
           messaging_shared_original = Path(sys.argv[10])
           auditlogs_shared_original = Path(sys.argv[11])
           allowlist_raw = sys.argv[12].strip()
+          core_shared_normalized = Path(sys.argv[13])
+          core_shared_original = Path(sys.argv[14])
+          integrations_shared_normalized = Path(sys.argv[15])
+          integrations_shared_original = Path(sys.argv[16])
 
           def read_keys(path):
               """Return dict of KEY=VALUE pairs, first occurrence wins."""
@@ -1103,6 +1163,13 @@ jobs:
           # Shared paths have separate contracts so private service keys
           # cannot leak into every runtime secret through a recursive export.
           for src in (
+              (
+                  core_shared_normalized if core_shared_normalized.exists() else core_shared_original,
+                  {"ENVIRONMENT", "DATABASE_SSLMODE", "PLATFORM_GRPC_TARGET",
+                   "PLATFORM_SERVICE_URL", "CONTROL_PLANE_SERVICE_URL",
+                   "BILLING_SERVICE_URL", "NOTIFICATION_SERVICE_URL",
+                   "MEDIA_SERVICE_URL", "GATEWAY_SERVICE_URL"},
+              ),
               (
                   auditlogs_shared_normalized if auditlogs_shared_normalized.exists() else auditlogs_shared_original,
                   {"AUDIT_SERVICE_URL", "AUDITLOGS_INGEST_URL",
@@ -1128,6 +1195,11 @@ jobs:
                       "INTERNAL_PATH_PREFIX",
                       "HEADER_INTERNAL_SECRET",
                       "HEADER_REQUEST_ID",
+                  },
+              ),
+              (
+                  integrations_shared_normalized if integrations_shared_normalized.exists() else integrations_shared_original,
+                  {
                       "R2_ENDPOINT", "R2_BUCKET",
                       "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY",
                   },
@@ -1169,7 +1241,7 @@ jobs:
           PY
 
           # Cleanup temporary files
-          rm -f "$service_file" "$shared_file" "$auth_shared_file" "$messaging_shared_file" "$auditlogs_shared_file" "$original_service" "$original_shared" "$original_auth_shared" "$original_messaging_shared" "$original_auditlogs_shared"
+          rm -f "$service_file" "$shared_file" "$auth_shared_file" "$messaging_shared_file" "$auditlogs_shared_file" "$core_shared_file" "$integrations_shared_file" "$original_service" "$original_shared" "$original_auth_shared" "$original_messaging_shared" "$original_auditlogs_shared" "$original_core_shared" "$original_integrations_shared"
 
           # Ensure file exists and is readable
           test -f "$RUNTIME_ENV_FILE" || {
@@ -1191,12 +1263,7 @@ jobs:
           path = Path(sys.argv[1])
           expected = sys.argv[2]
           service_name = sys.argv[3]
-          environment_key = {
-              "atunse-auth": "ATUNSE_AUTH_ENVIRONMENT",
-              "atunse-billing": "BILLING_ENVIRONMENT",
-              "atunse-gateway": "GATEWAY_ENVIRONMENT",
-              "atunse-platform": "PLATFORM_ENVIRONMENT",
-          }.get(service_name, "ENVIRONMENT")
+          environment_key = "ENVIRONMENT"
           try:
               lines = path.read_text(encoding="utf-8").splitlines()
           except (OSError, UnicodeError):

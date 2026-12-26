@@ -75,6 +75,7 @@ jobs:
   ci:
     name: ${{ inputs.service_name }} CI
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       TRIVY_VERSION: 0.76.1
     permissions:
