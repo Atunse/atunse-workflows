@@ -1423,7 +1423,14 @@ jobs:
             trap - ERR
             if [[ "$deployment_committed" != true ]]; then
               echo "Deployment failed; rolling back updated production services." >&2
+              for updated_service in "${updated_services[@]}"; do
+                echo "Collecting the last 50 service log lines before rollback of '$updated_service'." >&2
+                docker service logs --raw --timestamps --tail 50 "$updated_service" >&2 || \
+                  echo "Could not retrieve the last 50 service log lines for '$updated_service'." >&2
+              done
               for migrate_service in ${migration_services[@]+"${migration_services[@]}"}; do
+                docker service logs --raw --timestamps --tail 50 "$migrate_service" >&2 || \
+                  echo "Could not retrieve the last 50 service log lines for migration service '$migrate_service'." >&2
                 docker service rm "$migrate_service" >/dev/null 2>&1 || true
               done
               for updated_service in "${updated_services[@]}"; do
@@ -1526,7 +1533,36 @@ jobs:
             false
           }
           healthcheck_passed=false
+          fail_if_service_restarts_exhausted() {
+            local service="$1"
+            local restart_max_attempts=3
+            local service_tasks failed_tasks running_tasks first_error
+
+            service_tasks="$(docker service ps --no-trunc \
+              --format '{{.DesiredState}}|{{.CurrentState}}|{{.Error}}' "$service")"
+            failed_tasks="$(awk -F'|' '
+              $1 == "Shutdown" && ($2 ~ /^Failed/ || $2 ~ /^Rejected/) { failed++ }
+              END { print failed + 0 }
+            ' <<< "$service_tasks")"
+            running_tasks="$(awk -F'|' '
+              $1 == "Running" && $2 ~ /^Running/ { running++ }
+              END { print running + 0 }
+            ' <<< "$service_tasks")"
+            if (( running_tasks == 0 && failed_tasks >= restart_max_attempts )); then
+              first_error="$(awk -F'|' '
+                $1 == "Shutdown" && ($2 ~ /^Failed/ || $2 ~ /^Rejected/) && $3 != "" {
+                  print $3
+                  exit
+                }
+              ' <<< "$service_tasks")"
+              [[ -n "$first_error" ]] || first_error="no task error was recorded"
+              printf 'Service %s failed %s times. Last error: %s\n' \
+                "$service" "$failed_tasks" "$first_error" >&2
+              return 1
+            fi
+          }
           for attempt in {1..12}; do
+            fail_if_service_restarts_exhausted "$primary_service"
             if docker run --rm --network atunse-net "$healthcheck_image" --fail --silent --show-error --max-time 10 "$healthcheck_url"; then
               healthcheck_passed=true
               break
@@ -1815,12 +1851,23 @@ jobs:
             echo "SSM command ID: $command_id"
             if ! invocation="$(aws ssm get-command-invocation --command-id "$command_id" \
               --instance-id "$SWARM_MANAGER_INSTANCE_ID" \
-              --query '{Status:Status,Details:StandardErrorContent,Output:StandardOutputContent}' --output json)"; then
+              --query '{Status:Status,ResponseCode:ResponseCode,Details:StandardErrorContent,Output:StandardOutputContent}' --output json)"; then
               echo "::error::Could not retrieve the failed SSM command invocation details."
               exit 1
             fi
             printf '%s\n' "$invocation"
             invocation_status="$(jq -er '.Status' <<< "$invocation")"
+            invocation_response_code="$(jq -r '.ResponseCode // empty' <<< "$invocation")"
+            if jq -e '[.Details // "", .Output // ""] | join("\n") | test("(^|\\n)[^\\n]*\\bFailed\\b[^\\n]*")' \
+              <<< "$invocation" >/dev/null ||
+              { [[ "$invocation_response_code" =~ ^[0-9]+$ ]] && (( invocation_response_code != 0 )); }; then
+              echo "::error::The SSM invocation reports a failed task or non-zero exit code."
+            fi
+            last_failure_line="$(jq -r '[.Details // "", .Output // ""] | join("\n")' <<< "$invocation" |
+              awk '/Failed|Error/ { last = $0 } END { if (last != "") print last }')"
+            if [[ -n "$last_failure_line" ]]; then
+              printf '%s\n' "$last_failure_line"
+            fi
             case "$invocation_status" in
               Pending|InProgress|Delayed|Cancelling)
                 echo "::error::The SSM deployment is still $invocation_status after the wait limit. Do not rerun yet. Check this command ID in AWS Systems Manager Run Command."

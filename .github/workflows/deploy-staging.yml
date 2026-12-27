@@ -1831,9 +1831,17 @@ jobs:
           while true; do
             if invocation="$(aws ssm get-command-invocation --command-id "$command_id" \
               --instance-id "$SWARM_MANAGER_INSTANCE_ID" \
-              --query '{Status:Status,Details:StandardErrorContent,Output:StandardOutputContent}' --output json \
+              --query '{Status:Status,ResponseCode:ResponseCode,Details:StandardErrorContent,Output:StandardOutputContent}' --output json \
               2>"$workdir/ssm-invocation-error")"; then
               invocation_status="$(jq -er '.Status | strings' <<< "$invocation")"
+              invocation_response_code="$(jq -r '.ResponseCode // empty' <<< "$invocation")"
+              if jq -e '[.Details // "", .Output // ""] | join("\n") | test("(^|\\n)[^\\n]*\\bFailed\\b[^\\n]*")' \
+                <<< "$invocation" >/dev/null ||
+                { [[ "$invocation_response_code" =~ ^[0-9]+$ ]] && (( invocation_response_code != 0 )); }; then
+                printf '%s\n' "$invocation"
+                echo "::error::SSM deployment command $command_id reported a failed task or non-zero exit code."
+                exit 1
+              fi
               case "$invocation_status" in
                 Success)
                   jq -r '.Output // ""' <<< "$invocation"
@@ -1868,6 +1876,11 @@ jobs:
               echo "::error::SSM deployment command $command_id did not finish within ${STAGING_DEPLOYMENT_TIMEOUT_SECONDS} seconds. Current invocation details:"
               if [[ -n "${invocation:-}" ]]; then
                 printf '%s\n' "$invocation"
+                last_failure_line="$(jq -r '[.Details // "", .Output // ""] | join("\n")' <<< "$invocation" |
+                  awk '/Failed|Error/ { last = $0 } END { if (last != "") print last }')"
+                if [[ -n "$last_failure_line" ]]; then
+                  printf '%s\n' "$last_failure_line"
+                fi
               fi
               exit 1
             fi
