@@ -1210,6 +1210,10 @@ jobs:
                   integrations_shared_normalized,
                   integrations_shared_original,
               )
+              is_core_source = path in (
+                  core_shared_normalized,
+                  core_shared_original,
+              )
               for k, v in read_keys(path).items():
                   if (
                       service_name == "atunse-media"
@@ -1221,7 +1225,14 @@ jobs:
                   ):
                       print(f"Ignoring unused shared integration key {k} for {service_name}.")
                       continue
-                  if k not in allowed_shared_keys:
+                  # OpenTelemetry SDK vars are environment-level config; allow
+                  # any OTEL_* key in shared/core except OTEL_SERVICE_NAME,
+                  # which must stay per-service in /services/atunse-*.
+                  if k not in allowed_shared_keys and not (
+                      is_core_source
+                      and k.startswith("OTEL_")
+                      and k != "OTEL_SERVICE_NAME"
+                  ):
                       raise SystemExit(f"Unexpected shared runtime key {k} in {path.name}.")
                   if k in merged and merged[k] != v:
                       raise SystemExit(f"Shared runtime key {k} has conflicting values.")
