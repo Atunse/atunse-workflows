@@ -1165,8 +1165,8 @@ jobs:
                    "PLATFORM_SERVICE_URL", "CONTROL_PLANE_SERVICE_URL",
                    "BILLING_SERVICE_URL", "NOTIFICATION_SERVICE_URL",
                    "MEDIA_SERVICE_URL", "GATEWAY_SERVICE_URL",
-                   "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_TRACES_EXPORTER",
-                   "OTEL_RESOURCE_ATTRIBUTES"},
+                   "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_PROTOCOL",
+                   "OTEL_TRACES_EXPORTER", "OTEL_RESOURCE_ATTRIBUTES"},
               ),
               (
                   auditlogs_shared_normalized if auditlogs_shared_normalized.exists() else auditlogs_shared_original,
