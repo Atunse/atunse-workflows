@@ -542,6 +542,16 @@ jobs:
             cat pyproject.toml
           fi
 
+      - name: Ensure atunse protobuf files are up to date for deployment
+        if: inputs.language == 'python' && inputs.service_name == 'atunse-control-plane'
+        run: |
+          set -Eeuo pipefail
+          echo "Syncing atunse protobuf files from contracts..."
+          rm -rf atunse
+          cp -r atunse-contracts/gen/python/atunse ./atunse
+          ls -la atunse/
+          echo "Successfully synced atunse directory"
+
       - name: Build and publish immutable staging image
         id: build
         if: steps.existing_image.outputs.digest == ''
