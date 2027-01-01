@@ -99,7 +99,7 @@ on:
         required: false
         type: string
         default: "{}"
-        description: 'JSON object mapping companion Swarm service names to environment and network_aliases overrides; aliases require a single primary network.'
+        description: 'JSON object mapping Swarm service names to environment and network_aliases overrides; aliases require a single primary network.'
     secrets:
       INFRA_REPOSITORY_READ_TOKEN:
         description: Read-only token for the private atunse-infra repository
