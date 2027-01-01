@@ -1038,21 +1038,90 @@ jobs:
           import re
           from pathlib import Path
 
+          key_pattern = re.compile(r"[A-Z][A-Z0-9_]*")
+          base64_line_pattern = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+
+          def is_assignment(line):
+              candidate = line.strip()
+              key, separator, _ = candidate.partition("=")
+              return (
+                  bool(separator)
+                  and key_pattern.fullmatch(key) is not None
+                  and base64_line_pattern.fullmatch(candidate) is None
+              )
+
+          def invalid_env(line_number):
+              raise SystemExit(
+                  f"::error::Malformed Infisical dotenv syntax at line {line_number}; "
+                  "secret value omitted."
+              )
+
           def normalize_file(input_path, output_path):
-              """Convert Infisical KEY='value' format to KEY=value format."""
-              content = Path(input_path).read_text(encoding="utf-8-sig")  # -sig to strip BOM
+              """Normalize quoted and multiline Infisical values into safe dotenv lines."""
+              lines = Path(input_path).read_text(encoding="utf-8-sig").splitlines()
               normalized = []
-              for line_number, line in enumerate(content.splitlines(), start=1):
+              index = 0
+              while index < len(lines):
+                  line_number = index + 1
+                  line = lines[index]
+                  index += 1
                   stripped = line.strip()
                   if not stripped or stripped.startswith("#"):
                       continue
                   key, separator, value = stripped.partition("=")
-                  if not separator or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
-                      print(f"::warning::Skipping invalid line {line_number} in {input_path}: {repr(stripped[:100])}")
-                      continue
+                  if not separator or key_pattern.fullmatch(key) is None:
+                      invalid_env(line_number)
                   value = value.strip()
-                  if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-                      value = value[1:-1]
+                  if value.startswith(("'", '"')):
+                      quote = value[0]
+                      parts = [value[1:]]
+                      if parts[0].endswith(quote):
+                          parts[0] = parts[0][:-1]
+                      else:
+                          while index < len(lines):
+                              continuation = lines[index].rstrip()
+                              continuation_number = index + 1
+                              index += 1
+                              if continuation.endswith(quote):
+                                  parts.append(continuation[:-1])
+                                  break
+                              if is_assignment(continuation):
+                                  invalid_env(continuation_number)
+                              parts.append(continuation)
+                          else:
+                              invalid_env(line_number)
+                      value = r"\n".join(parts)
+                  elif (
+                      value.startswith("-----BEGIN ")
+                      or (
+                          not value
+                          and index < len(lines)
+                          and lines[index].strip().startswith("-----BEGIN ")
+                      )
+                  ) and "-----END " not in value:
+                      if value:
+                          parts = [value]
+                      else:
+                          parts = [lines[index].strip()]
+                          index += 1
+                      found_end = False
+                      while index < len(lines):
+                          continuation = lines[index].strip()
+                          continuation_number = index + 1
+                          if not continuation:
+                              index += 1
+                              continue
+                          if is_assignment(continuation):
+                              if found_end:
+                                  break
+                              invalid_env(continuation_number)
+                          parts.append(continuation)
+                          index += 1
+                          if continuation.startswith("-----END "):
+                              found_end = True
+                      if not found_end:
+                          invalid_env(line_number)
+                      value = r"\n".join(parts)
                   # Empty values are legitimate (e.g. PORTAL_GATEWAY_URL must be "" in same_zone mode).
                   # A secret missing from Infisical never appears in the export, so this check only
                   # ever rejected deliberately-empty values; the app's own config validation is the gate.
