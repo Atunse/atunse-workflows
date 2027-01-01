@@ -634,7 +634,7 @@ jobs:
           # Use the platform recorded in the staging image, not the runner's
           # default architecture.
           TRIVY_PLATFORM: ${{ steps.image.outputs.platform }}
-        uses: aquasecurity/trivy-action@76071ef0d7ec797419534a183b498b4d6366cf37 # v0.31.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: v0.76.1
           image-ref: ${{ steps.image.outputs.name }}@${{ steps.image.outputs.digest }}
