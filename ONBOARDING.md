@@ -31,6 +31,10 @@ Copy the complete ARN values (format:
 Do not enter just the IAM role name.
 ```
 AWS_REGION = us-east-1
+# ARM: staging IMAGE_ARCH = arm64
+# staging
+IMAGE_ARCH = amd64
+# prod (unchanged)
 IMAGE_ARCH = arm64
 ```
 Use the staging role and document outputs in the Infisical `staging`
